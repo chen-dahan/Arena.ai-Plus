@@ -1,3 +1,5 @@
+
+
 # Arena.ai Plus <img src="icons/arenaaiplus-icon.svg" width="36" align="top">
 
 *Formerly known as LMArena Plus*
@@ -21,7 +23,7 @@ The core value metric - designed to surface the **smartest models for the lowest
 - Helps you identify which models deliver the most intelligence per dollar.
 
 ### <img src="icons/arenaaiplus-icon.svg" width="16" align="center"> Deep Model Insights
-- **Model Age** - See how many days since each model was released, so you can spot the newest contenders at a glance.
+- **Model Age** - See how many days since each model became available on OpenRouter, so you can spot the newest contenders at a glance.
 - **Modalities** - Visual icons indicating support for Text, Image, Audio, or Video (both Input and Output).
 
 ### <img src="icons/arenaaiplus-icon.svg" width="16" align="center"> Generation Alerts
