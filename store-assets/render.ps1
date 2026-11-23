@@ -20,6 +20,7 @@ $sizes = [ordered]@{
   '05-every-board'   = '1280,800'
   'promo-small'      = '440,280'
   'promo-marquee'    = '1400,560'
+  'kofi-cover'       = '1500,500'
 }
 
 foreach ($name in $sizes.Keys) {

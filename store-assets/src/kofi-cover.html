@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Ko-fi cover</title>
+<link rel="stylesheet" href="common.css">
+<style>
+  /* Ko-fi crops covers to roughly 3:1 - keep everything inside the middle band */
+  .copy { position: absolute; left: 120px; top: 0; bottom: 0; width: 760px; display: flex; flex-direction: column; justify-content: center; }
+  .copy .wordmark { font-size: 30px; }
+  .copy .wordmark img { width: 34px; height: 34px; }
+  .copy { width: 700px; }
+  h1 { font-size: 66px; margin-top: 22px; }
+  .lede { margin-top: 16px; font-size: 21px; }
+  .shot { left: 900px; top: 74px; width: 452px; height: 352px; }
+  .shot img { position: absolute; width: 1080px; left: -634px; top: 0; }
+  .hl { left: 6px; top: 6px; right: 6px; bottom: 6px; }
+</style>
+</head>
+<body>
+  <div class="copy">
+    <span class="wordmark"><img src="../../icons/arenaaiplus-icon.svg" alt=""><span><em>Arena</em>.ai Plus</span></span>
+    <h1>See what every model<br><em>really</em> costs.</h1>
+    <p class="lede">Free Chrome extension for Arena.ai's leaderboards.</p>
+  </div>
+  <div class="card shot">
+    <img src="../captures/webdev-list.png" alt="">
+    <div class="highlight hl"></div>
+  </div>
+</body>
+</html>
