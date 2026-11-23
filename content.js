@@ -1,5 +1,5 @@
 /*
- * Arena.ai Plus - Adds pricing and other useful data to Arena.ai's leaderboard tables.
+ * Arena.ai Plus - Adds extra columns to Arena.ai's leaderboards.
  * Copyright (C) 2025 Arena.ai Plus
  *
  * This program is free software: you can redistribute it and/or modify
@@ -12,297 +12,418 @@
   'use strict';
 
   // ============================================
-  // Configuration
+  // Configuration & state
   // ============================================
-  const CONFIG = {
-    OPENROUTER_URL: 'https://openrouter.ai/api/v1/models',
-    COLUMN_MARKER: 'data-lmarena-price-injected',
-    ROW_MARKER: 'data-lmarena-row-processed',
-    TOOLTIP_SHOW_DELAY: 50,
-    TOOLTIP_HIDE_DELAY: 100,
-    TOKEN_UNIT_KEY: 'lmarena-token-unit',
-    COLUMN_VISIBILITY_KEY: 'lmarena-column-visibility',
-    BATTLE_NOTIFICATION_KEY: 'lmarena-battle-notification',
-    DEFAULT_TOKEN_UNIT: 1000000,
-    DEFAULT_COLUMN_VISIBILITY: {
-      'bang-for-buck': true,
-      'model-age': true,
-      'modalities': true
+  const OPENROUTER_URL = 'https://openrouter.ai/api/v1/models';
+  const ICON_URL = chrome.runtime.getURL('icons/arenaaiplus-icon.svg');
+
+  let columnVisibility = { ...DEFAULT_COLUMN_VISIBILITY };
+  let notificationsEnabled = true;
+
+  // ============================================
+  // Helpers
+  // ============================================
+  function escapeHtml(value) {
+    return String(value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function normalizeDisplayName(name) {
+    return String(name || '').toLowerCase().replace(/\s+/g, ' ').trim();
+  }
+
+  function formatPrice(value) {
+    if (value == null || isNaN(value)) return null;
+    if (value === 0) return '$0';
+    if (value >= 100) return `$${Math.round(value)}`;
+    if (value >= 10) return `$${parseFloat(value.toFixed(1))}`;
+    if (value >= 0.1) return `$${parseFloat(value.toFixed(2))}`;
+    return `$${parseFloat(value.toFixed(3))}`;
+  }
+
+  // ============================================
+  // Bang for Buck: quality² per cost^0.3
+  // ============================================
+  // Quality counts more than price: value = quality^2 ÷ cost^0.3, so halving the cost
+  // lifts value by ~23%, while dropping halfway from #1 toward the median model costs 75%.
+  const QUALITY_WEIGHT = 2;
+  const COST_WEIGHT = 0.3;
+  // Savings beyond this many times cheaper than the leaderboard's #1 stop counting
+  // (once a task costs a fraction of a cent, quality should decide).
+  const MAX_SAVINGS_FACTOR = 10;
+
+  function median(values) {
+    const sorted = values.filter(v => Number.isFinite(v)).sort((a, b) => a - b);
+    if (!sorted.length) return null;
+    const mid = Math.floor(sorted.length / 2);
+    return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  }
+
+  // The list price in the board's unit, used only to estimate a cost when Arena hasn't measured one
+  function unitPrice(model) {
+    if (model.unit === 'image') return model.pricePerImage > 0 ? model.pricePerImage : null;
+    if (model.unit === 'second') return model.pricePerSecond > 0 ? model.pricePerSecond : null;
+    if (model.inputPrice == null || model.outputPrice == null) return null;
+    const blended = (3 * model.inputPrice + model.outputPrice) / 4; // Arena's own 3:1 blend
+    return blended > 0 ? blended : null;
+  }
+
+  /**
+   * Scores every model on a board (0-100, 100 = best value on this leaderboard):
+   *   quality = 1 − (#1's score − score) / (#1's score − median score)   [1 for #1, 0 at the median]
+   *   value   = quality² ÷ cost^0.3,  cost floored at (#1's cost ÷ 10)
+   * Measuring quality against the board's own spread keeps it fair across boards: 50 points is
+   * a small gap on WebDev (#1 vs #4) but a big one on Text (#1 vs #30).
+   */
+  function scoreBangForBuck(models) {
+    // Only meaningful on Elo-style scales (Arena scores, agent indexes) - not 0-100 indexes like Alignment
+    if (!models.some(m => m.score > 500)) return;
+
+    // Models without a measured cost: estimate from list price × the board's typical usage
+    const usage = median(models.map(m => {
+      const price = unitPrice(m);
+      return m.measuredCost > 0 && price ? m.measuredCost / price : NaN;
+    }));
+    for (const m of models) {
+      const price = unitPrice(m);
+      m.cost = m.measuredCost > 0 ? m.measuredCost : (usage && price ? price * usage : null);
+      m.costEstimated = !(m.measuredCost > 0) && m.cost != null;
+    }
+
+    const priced = models.filter(m => m.cost > 0 && Number.isFinite(m.score));
+    if (priced.length < 3) return;
+    const leader = priced.reduce((a, b) => (b.score > a.score ? b : a));
+    // The spread comes from models Arena actually measured (current, actively used ones); the long
+    // tail of old models with only a list price would drag the median down and flatten every gap.
+    const measured = priced.filter(m => !m.costEstimated);
+    const spread = leader.score - median((measured.length >= 10 ? measured : priced).map(m => m.score));
+    if (!(spread > 0)) return;
+    const floor = leader.cost / MAX_SAVINGS_FACTOR;
+    for (const m of priced) {
+      m.quality = Math.max(0.01, 1 - (leader.score - m.score) / spread);
+      m.logValue = QUALITY_WEIGHT * Math.log(m.quality) - COST_WEIGHT * Math.log(Math.max(m.cost, floor));
+    }
+    const best = Math.max(...priced.map(m => m.logValue));
+    for (const m of priced) m.bfb = 100 * Math.exp(m.logValue - best);
+  }
+
+  // ============================================
+  // Arena data (embedded in each leaderboard page)
+  // ============================================
+  // Arena's pages carry their data as a React Server Components payload
+  // (self.__next_f.push([1,"..."]) scripts). A page embeds several leaderboard lists at once
+  // (the one on screen plus summaries of others), in two shapes:
+  //   arena boards: {"rank":1,"modelKey":"...","modelDisplayName":"...","rating":1822.3,
+  //                  "inputPricePerMillion":8,"outputPricePerMillion":40,...}
+  //   agent boards: {"key":"...","rank":1,"model":"...","score":1486.5,"costPerTask":19.1,...}
+  // Prices are per model, so they're collected from whichever entry has them; the list that
+  // matches the rows on screen provides score and rank (see boardFor()).
+  function modelKeyOf(item) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+    const key = item.modelKey ?? item.contenderName ?? item.key;
+    return typeof key === 'string' && key ? key : null;
+  }
+
+  function scoreOf(item) {
+    const score = item.rating ?? item.score ?? item.avgScore?.value ?? item.index?.value;
+    return typeof score === 'number' ? score : null;
+  }
+
+  // Arena model keys end in a random 4-character id ("claude-fable-5.2-max-n8f7");
+  // some boards (Alignment) use the key without it.
+  // The id can't be told apart from a real word by shape alone ("xafu" vs "luna"), so only strip it
+  // when it contains a digit or follows an effort level ("gpt-6.1-sol-max-xafu").
+  function baseModelKey(key) {
+    const m = key.match(/^(.*)-([a-z0-9]{4})$/);
+    if (!m) return key;
+    const [, rest, id] = m;
+    return /\d/.test(id) || /-(max|xhigh|high|medium|low|minimal|none)$/.test(rest) ? rest : key;
+  }
+
+  // "Gemini 4 Neon (High)" -> "gemini 4 neon"
+  function familyName(name) {
+    return normalizeDisplayName(String(name || '').replace(/\s*\([^)]*\)/g, ''));
+  }
+
+  // Same model regardless of reasoning-effort setting ("gpt-6-astra" ~ "gpt-6-astra-max-ubcg")
+  function familyModelKey(key) {
+    return baseModelKey(key).replace(/-(max|xhigh|high|medium|low|minimal|none)$/, '');
+  }
+
+  function priceFor(data, key, name) {
+    // Token prices don't change with effort level, but per-image prices do change with quality,
+    // so the effort-level and name fallbacks only borrow token prices.
+    const tokensOnly = p => p && p.inputPrice != null
+      ? { inputPrice: p.inputPrice, outputPrice: p.outputPrice, pricePerImage: null, pricePerSecond: null }
+      : null;
+    const candidates = [
+      data.prices.get(key),
+      data.pricesByBase.get(key),
+      data.pricesByBase.get(baseModelKey(key)),
+      tokensOnly(data.pricesByFamily.get(familyModelKey(key))),
+      // Some boards use internal codenames as keys ("cobalt-c-ksh7"), so fall back to the name
+      tokensOnly(data.pricesByName.get(familyName(name)))
+    ];
+    return candidates.find(p => p && Object.values(p).some(v => v != null)) || {};
+  }
+
+  // Prices are per model, so take them from whichever entry carries them
+  function recordPrice(prices, key, item) {
+    if (!('inputPricePerMillion' in item || 'pricePerImage' in item || 'pricePerSecond' in item)) return;
+    const price = {
+      inputPrice: item.inputPricePerMillion ?? null,
+      outputPrice: item.outputPricePerMillion ?? null,
+      // Image / video leaderboards price per unit instead of per token
+      pricePerImage: item.pricePerImage ?? null,
+      pricePerSecond: item.pricePerSecond ?? null
+    };
+    const hasAny = p => p && Object.values(p).some(v => v != null);
+    const known = prices.get(key);
+    if (!hasAny(known) && (hasAny(price) || !known)) prices.set(key, price);
+  }
+
+  // If a list's raw scores aren't what Arena displays (agent boards show a rescaled "Index"),
+  // fit displayed = a × raw + b from the visible rows. Returns null when no rescaling is needed.
+  function fitScale(pairs) {
+    if (pairs.length < 2) return null;
+    if (pairs.every(([raw, shown]) => Math.abs(raw - shown) <= 0.51)) return null;
+    const n = pairs.length;
+    const mx = pairs.reduce((s, [x]) => s + x, 0) / n;
+    const my = pairs.reduce((s, [, y]) => s + y, 0) / n;
+    const sxx = pairs.reduce((s, [x]) => s + (x - mx) ** 2, 0);
+    if (sxx === 0) return null;
+    const a = pairs.reduce((s, [x, y]) => s + (x - mx) * (y - my), 0) / sxx;
+    return { a, b: my - a * mx };
+  }
+
+  const ArenaData = {
+    cache: new Map(),
+    initialKey: null,
+
+    currentKey() {
+      return window.location.pathname + window.location.search;
+    },
+
+    decodePayload(texts) {
+      let payload = '';
+      const re = /self\.__next_f\.push\(\[1,("(?:[^"\\]|\\.)*")\]\)/g;
+      for (const text of texts) {
+        let m;
+        while ((m = re.exec(text))) {
+          try { payload += JSON.parse(m[1]); } catch (e) { /* skip malformed chunk */ }
+        }
+      }
+      return payload;
+    },
+
+    parse(texts) {
+      const payload = this.decodePayload(texts);
+      const groups = [];
+      const prices = new Map();
+      const names = new Map();
+      const costs = new Map();
+      const contexts = new Map();
+
+      // Walk every JSON value in the payload; any array of model objects is a candidate list.
+      const visit = (node) => {
+        if (Array.isArray(node)) {
+          const entries = [];
+          for (const item of node) {
+            const key = modelKeyOf(item);
+            const score = key ? scoreOf(item) : null;
+            if (key && score != null) {
+              entries.push({ key, name: item.modelDisplayName ?? item.model ?? item.modelName ?? key, rank: item.rank, score });
+            }
+            visit(item);
+          }
+          if (entries.length >= 3) groups.push(entries);
+        } else if (node && typeof node === 'object') {
+          const key = modelKeyOf(node);
+          if (key) {
+            recordPrice(prices, key, node);
+            const name = node.modelDisplayName ?? node.model ?? node.modelName;
+            if (typeof name === 'string' && !names.has(key)) names.set(key, name);
+            // Arena's measured median cost per task / image / video ("Cost per … (P50)").
+            // Skip it when most samples weren't priced - Arena shows those as N/A too.
+            const mostlyPriced = !(node.totalSampleCount > 0) || node.pricedSampleCount / node.totalSampleCount >= 0.5;
+            if (typeof node.medianUsd === 'number' && mostlyPriced && !costs.has(key)) costs.set(key, node.medianUsd);
+            if (node.contextLength > 0 && !contexts.has(key)) contexts.set(key, node.contextLength);
+          }
+          for (const value of Object.values(node)) visit(value);
+        }
+      };
+
+      // RSC rows look like `6c:[...]` / `7d:{...}`; other row types (modules, text) are skipped
+      for (const line of payload.split('\n')) {
+        const m = line.match(/^[0-9a-f]+:([[{].*)$/);
+        if (!m) continue;
+        try { visit(JSON.parse(m[1])); } catch (e) { /* not a JSON row */ }
+      }
+      const pricesByBase = new Map();
+      const pricesByFamily = new Map();
+      const pricesByName = new Map();
+      const hasAny = p => p && Object.values(p).some(v => v != null);
+      for (const [key, price] of prices) {
+        const base = baseModelKey(key);
+        if (!hasAny(pricesByBase.get(base))) pricesByBase.set(base, price);
+        if (price.inputPrice == null) continue;
+        const family = familyModelKey(key);
+        if (!pricesByFamily.has(family)) pricesByFamily.set(family, price);
+        const name = familyName(names.get(key));
+        if (name && !pricesByName.has(name)) pricesByName.set(name, price);
+      }
+      const costsByBase = new Map();
+      for (const [key, cost] of costs) {
+        if (!costsByBase.has(baseModelKey(key))) costsByBase.set(baseModelKey(key), cost);
+      }
+      // Context window is a property of the model, the same at every effort level ("gpt-6-astra" ~ "gpt-6-astra-max-ubcg")
+      const contextsByFamily = new Map();
+      const contextsByName = new Map();
+      for (const [key, tokens] of contexts) {
+        if (!contextsByFamily.has(familyModelKey(key))) contextsByFamily.set(familyModelKey(key), tokens);
+        const name = familyName(names.get(key));
+        if (name && !contextsByName.has(name)) contextsByName.set(name, tokens);
+      }
+      return {
+        groups, prices, pricesByBase, pricesByFamily, pricesByName, costs, costsByBase,
+        contexts, contextsByFamily, contextsByName, boards: new Map()
+      };
+    },
+
+    // Build the model table for one leaderboard list (cached per list).
+    // `scale` maps raw scores onto the scale Arena displays (agent boards show an "Index").
+    buildBoard(data, groupIndex, scale) {
+      if (data.boards.has(groupIndex)) return data.boards.get(groupIndex);
+      const byKey = new Map();
+      const byName = new Map();
+      for (const entry of data.groups[groupIndex]) {
+        if (byKey.has(entry.key)) continue;
+        const price = priceFor(data, entry.key, entry.name);
+        const model = {
+          key: entry.key,
+          name: entry.name,
+          rank: entry.rank,
+          score: scale ? scale.a * entry.score + scale.b : entry.score,
+          inputPrice: price.inputPrice ?? null,
+          outputPrice: price.outputPrice ?? null,
+          pricePerImage: price.pricePerImage ?? null,
+          pricePerSecond: price.pricePerSecond ?? null,
+          measuredCost: data.costs.get(entry.key) ?? data.costsByBase.get(baseModelKey(entry.key)) ?? null,
+          contextLength: data.contexts.get(entry.key) ?? data.contextsByFamily.get(familyModelKey(entry.key)) ??
+            data.contextsByName.get(familyName(entry.name)) ?? null
+        };
+        byKey.set(model.key, model);
+        const nameKey = normalizeDisplayName(model.name);
+        if (!byName.has(nameKey)) byName.set(nameKey, model);
+      }
+      const models = [...byKey.values()];
+
+      // Each leaderboard has one main price unit (tokens for text, per image / per second
+      // for image and video boards). Show only that unit so the column stays comparable.
+      const counts = {
+        token: models.filter(m => tokenPriceSum(m) != null).length,
+        image: models.filter(m => m.pricePerImage > 0).length,
+        second: models.filter(m => m.pricePerSecond > 0).length
+      };
+      const unit = counts.image > counts.token && counts.image >= counts.second ? 'image'
+        : counts.second > counts.token ? 'second' : 'token';
+      for (const model of models) {
+        model.unit = unit;
+        model.bfb = null;
+      }
+      scoreBangForBuck(models);
+
+      // Medals for the top 3 Bang for Buck models on this leaderboard
+      const medals = new Map();
+      [...byKey.values()]
+        .filter(m => m.bfb != null)
+        .sort((a, b) => b.bfb - a.bfb)
+        .slice(0, 3)
+        .forEach((m, i) => medals.set(m.key, ['🥇', '🥈', '🥉'][i]));
+
+      const taskNoun = unit === 'image' ? 'image' : unit === 'second' ? 'video' : 'task';
+      const board = { byKey, byName, medals, unit, taskNoun };
+      data.boards.set(groupIndex, board);
+      return board;
+    },
+
+    // Pick the list in the payload that matches the rows on screen (same models, same scores)
+    boardFor(data, ol) {
+      if (ol._aplusData === data && ol._aplusGroup != null) {
+        return this.buildBoard(data, ol._aplusGroup, ol._aplusScale);
+      }
+      const rows = [...ol.children].filter(li => li.tagName === 'LI').map(li => ({
+        key: rowLinkKey(li),
+        names: rowLeafTexts(li).map(normalizeDisplayName),
+        score: rowScore(li),
+        rank: rowRank(li)
+      }));
+      let best = -1;
+      let bestHits = 0;
+      let bestPairs = [];
+      data.groups.forEach((group, index) => {
+        const byKey = new Map();
+        const byName = new Map();
+        for (const entry of group) {
+          if (!byKey.has(entry.key)) byKey.set(entry.key, entry);
+          const name = normalizeDisplayName(entry.name);
+          if (!byName.has(name)) byName.set(name, entry);
+        }
+        let hits = 0;
+        const pairs = [];
+        for (const row of rows) {
+          const entry = (row.key && byKey.get(row.key)) || row.names.map(n => byName.get(n)).find(Boolean);
+          if (!entry) continue;
+          hits += 1;
+          if (row.score != null && Math.abs(entry.score - row.score) <= 0.51) hits += 10;
+          if (row.rank != null && entry.rank === row.rank) hits += 5;
+          if (row.score != null) pairs.push([entry.score, row.score]);
+        }
+        if (hits > bestHits) {
+          bestHits = hits;
+          best = index;
+          bestPairs = pairs;
+        }
+      });
+      if (best < 0) return null;
+      ol._aplusData = data;
+      ol._aplusGroup = best;
+      ol._aplusScale = fitScale(bestPairs);
+      return this.buildBoard(data, best, ol._aplusScale);
+    },
+
+    async load() {
+      const key = this.currentKey();
+      if (!this.cache.has(key)) {
+        this.cache.set(key, this._fetch(key).catch(error => {
+          console.warn('[Arena.ai Plus] Failed to load leaderboard data:', error);
+          this.cache.delete(key);
+          return null;
+        }));
+      }
+      return this.cache.get(key);
+    },
+
+    async _fetch(key) {
+      // The page we were loaded on already has its data inline.
+      if (key === this.initialKey) {
+        const inline = this.parse([...document.scripts].filter(s => !s.src).map(s => s.textContent));
+        if (inline.groups.length > 0) return inline;
+      }
+      // After client-side navigation, fetch the server-rendered page for the new URL.
+      const response = await fetch(key, { credentials: 'same-origin' });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      return this.parse([await response.text()]);
     }
   };
 
-  // Global settings
-  let currentTokenUnit = CONFIG.DEFAULT_TOKEN_UNIT;
-  let currentColumnVisibility = { ...CONFIG.DEFAULT_COLUMN_VISIBILITY };
-  let battleNotificationEnabled = false;
-
-  // Labs view detection
-  function isLabsView() {
-    return new URLSearchParams(window.location.search).get('rankBy') === 'labs';
-  }
-
-  // Plain /leaderboard detection — the mixed "all" overview leaderboard.
-  // Specific leaderboards live at sub-paths like /leaderboard/text, /leaderboard/text-to-image, etc.
-  // On the root overview there is very little horizontal space, so we only inject Pricing.
-  function isPlainLeaderboard() {
-    const path = window.location.pathname;
-    return path === '/leaderboard' || path === '/leaderboard/';
-  }
-
   // ============================================
-  // Token Unit Helpers
-  // ============================================
-  function getTokenUnitLabel(unit) {
-    switch (unit) {
-      case 1000000: return '1M';
-      case 100000: return '100K';
-      default: return '1M';
-    }
-  }
-
-  function convertCostToUnit(costPer1M, targetUnit) {
-    return costPer1M * (targetUnit / 1000000);
-  }
-
-  function formatCost(cost) {
-    return cost.toFixed(2);
-  }
-
-  // ============================================
-  // Elo per Dollar Helpers (Logarithmic Formula with Rank Penalty)
-  // ============================================
-  const ELO_BASELINE = 1000;
-
-  // Rank decay base: Each rank gets this % of the previous rank's score
-  // 1.0 = no penalty (all ranks equal)
-  // 0.97 = gentle exponential decay (recommended)
-  // 0.95 = moderate decay
-  // 0.90 = aggressive decay
-  const RANK_DECAY_BASE = 0.88;
-
-  /**
-   * Calculate Value Score using logarithmic price compression with exponential rank penalty
-   * Formula: (Elo - baseline) / log(1 + Price) × RANK_DECAY_BASE^(rank - 1)
-   * 
-   * This formula compresses the "price penalty" - for a business, the difference
-   * between $5 and $30 is not "6x the pain", it's just a higher tier of operating cost.
-   * 
-   * The exponential rank penalty ensures:
-   * - Top ranks (1-10) are penalized gently
-   * - Lower ranks (50+) are penalized more aggressively
-   * 
-   * @param {number} arenaScore - The model's Arena Score (Elo)
-   * @param {number} inputCostPer1M - Input cost per 1M tokens
-   * @param {number} outputCostPer1M - Output cost per 1M tokens
-   * @param {number} rank - The model's rank (1 = best, higher = worse)
-   * @returns {number|null} - Value score or null if not calculable
-   */
-  function calculateBangForBuck(arenaScore, inputCostPer1M, outputCostPer1M, rank = 1) {
-    if (!arenaScore || arenaScore <= ELO_BASELINE) return null; // Need Elo > baseline for positive score
-    const blendedPrice = (inputCostPer1M + outputCostPer1M) / 2;
-    if (blendedPrice <= 0) return null; // Free models get N/A (can't calculate value ratio)
-    // Base formula: (Elo - baseline) / log(1 + Price)
-    const baseScore = (arenaScore - ELO_BASELINE) / Math.log(1 + blendedPrice);
-    // Apply exponential rank penalty: multiply by RANK_DECAY_BASE^(rank-1)
-    // Rank 1 gets full score (1.0), each subsequent rank loses a fixed %
-    const safeRank = Math.max(rank, 1);
-    const rankMultiplier = Math.pow(RANK_DECAY_BASE, safeRank - 1);
-    return baseScore * rankMultiplier;
-  }
-
-  async function loadPreferences() {
-    try {
-      const result = await chrome.storage.sync.get([
-        CONFIG.TOKEN_UNIT_KEY,
-        CONFIG.COLUMN_VISIBILITY_KEY,
-        CONFIG.BATTLE_NOTIFICATION_KEY
-      ]);
-      currentTokenUnit = result[CONFIG.TOKEN_UNIT_KEY] || CONFIG.DEFAULT_TOKEN_UNIT;
-      currentColumnVisibility = result[CONFIG.COLUMN_VISIBILITY_KEY] || { ...CONFIG.DEFAULT_COLUMN_VISIBILITY };
-      battleNotificationEnabled = result[CONFIG.BATTLE_NOTIFICATION_KEY] ?? true;
-    } catch (error) {
-      console.warn('[LMArena Plus] Failed to load preferences:', error);
-      currentTokenUnit = CONFIG.DEFAULT_TOKEN_UNIT;
-      currentColumnVisibility = { ...CONFIG.DEFAULT_COLUMN_VISIBILITY };
-      battleNotificationEnabled = false;
-    }
-  }
-
-  // ============================================
-  // Column Visibility Helpers
-  // ============================================
-
-  function applyColumnVisibility() {
-    const columnVisibilityMap = {
-      'bang-for-buck': { header: '.lmarena-bfb-header', cell: '.lmarena-bfb-cell' },
-      'model-age': { header: '.lmarena-age-header', cell: '.lmarena-age-cell' },
-      'modalities': { header: '.lmarena-mod-header', cell: '.lmarena-mod-cell' }
-    };
-
-    for (const [key, selectors] of Object.entries(columnVisibilityMap)) {
-      const display = currentColumnVisibility[key] ? '' : 'none';
-      document.querySelectorAll(selectors.header).forEach(el => el.style.display = display);
-      document.querySelectorAll(selectors.cell).forEach(el => el.style.display = display);
-    }
-  }
-
-  // ============================================
-  // Loading State Manager
-  // ============================================
-  class LoadingManager {
-    setLoading(cells, loading, cellType = 'price') {
-      const classMap = {
-        'price': 'lmarena-price-cell--loading',
-        'bfb': 'lmarena-bfb-cell--loading',
-        'age': 'lmarena-age-cell--loading',
-        'ctx': 'lmarena-ctx-cell--loading',
-        'mod': 'lmarena-mod-cell--loading'
-      };
-      const loadingClass = classMap[cellType] || classMap['price'];
-
-      cells.forEach(cell => {
-        if (loading) {
-          cell.textContent = 'Loading';
-          cell.classList.add(loadingClass);
-          cell.classList.remove('lmarena-price-cell--na', 'lmarena-bfb-cell--na', 'lmarena-age-cell--na', 'lmarena-ctx-cell--na', 'lmarena-mod-cell--na');
-        } else {
-          cell.classList.remove(loadingClass);
-        }
-      });
-    }
-  }
-
-  // ============================================
-  // Notification Manager (Simplified)
-  // ============================================
-  class NotificationManager {
-    constructor() {
-      this.observer = null;
-      this.lastButtonState = false; // Track if buttons were visible last check
-    }
-
-    start() {
-      if (this.observer) return;
-      this._startObserving();
-    }
-
-    stop() {
-      if (this.observer) {
-        this.observer.disconnect();
-        this.observer = null;
-      }
-    }
-
-    setEnabled(enabled) {
-      if (enabled) {
-        this.start();
-      } else {
-        this.stop();
-      }
-    }
-
-    _startObserving() {
-      this.observer = new MutationObserver(() => {
-        this._checkForCompletion();
-      });
-
-      this.observer.observe(document.body, {
-        childList: true,
-        subtree: true
-      });
-
-      this._checkForCompletion();
-    }
-
-    _checkForCompletion() {
-      if (!battleNotificationEnabled) return;
-
-      // Simple check: look for any voting/rating buttons
-      const buttons = document.querySelectorAll('button');
-      let votingButtonsVisible = false;
-
-      for (const btn of buttons) {
-        const text = btn.textContent.toLowerCase();
-        const ariaLabel = (btn.getAttribute('aria-label') || '').toLowerCase();
-
-        // Any of these indicate generation is complete
-        if (text.includes('is better') ||
-          text.includes('both are good') ||
-          text.includes('both are bad') ||
-          ariaLabel.includes('like this response') ||
-          ariaLabel.includes('dislike this response')) {
-          votingButtonsVisible = true;
-          break;
-        }
-      }
-
-      // Only notify when buttons first appear (transition from false to true)
-      if (votingButtonsVisible && !this.lastButtonState) {
-        this._sendNotification();
-      }
-
-      this.lastButtonState = votingButtonsVisible;
-    }
-
-    async _sendNotification() {
-      if (!('Notification' in window)) return;
-
-      if (Notification.permission === 'default') {
-        const permission = await Notification.requestPermission();
-        if (permission !== 'granted') return;
-      }
-
-      if (Notification.permission !== 'granted') return;
-
-      // Don't notify if tab is visible, just flash title
-      if (document.visibilityState === 'visible') {
-        this._flashTitle();
-        return;
-      }
-
-      const notification = new Notification('Arena.ai Ready! 🏆', {
-        body: 'Generation complete - ready to vote!',
-        icon: chrome.runtime.getURL('icons/icon128.png'),
-        tag: 'lmarena-ready',
-        renotify: true,
-        requireInteraction: false
-      });
-
-      notification.onclick = () => {
-        window.focus();
-        notification.close();
-      };
-
-      this._flashTitle();
-    }
-
-    _flashTitle() {
-      const originalTitle = document.title;
-      let isFlashing = true;
-      let flashCount = 0;
-
-      const flashInterval = setInterval(() => {
-        if (flashCount >= 6 || document.visibilityState === 'visible') {
-          document.title = originalTitle;
-          clearInterval(flashInterval);
-          return;
-        }
-
-        document.title = isFlashing ? '🏆 Ready to Vote!' : originalTitle;
-        isFlashing = !isFlashing;
-        flashCount++;
-      }, 1000);
-    }
-  }
-
-  // ============================================
-  // Model Matcher Utility (Shared by all services)
+  // OpenRouter data (model age + modalities)
   // ============================================
   const ModelMatcher = {
-    /**
-     * Normalize a model name for matching.
-     * Handles URL encoding, version separators, and whitespace.
-     */
     normalizeModelName(name) {
       if (!name) return '';
       return name
@@ -314,10 +435,7 @@
         .trim();
     },
 
-    /**
-     * Check if a character position represents a version number continuation.
-     * This prevents gpt-4 from matching gpt-4.5
-     */
+    // Prevents gpt-4 from matching gpt-4.5
     _isVersionContinuation(str, pos, key) {
       const charAfter = str[pos];
       const charAfterPlus1 = str[pos + 1];
@@ -326,1670 +444,993 @@
         key[key.length - 1] >= '0' && key[key.length - 1] <= '9';
     },
 
-    /**
-     * Strip common suffixes like -preview, -beta, -latest
-     */
-    _stripSuffixes(normalized) {
-      return normalized
-        .replace(/[.-](preview|beta|latest|v\d+)(\b|$)/gi, '')
-        .replace(/[.-]\d{8}(\b|$)/g, '');
-    },
-
-    /**
-     * Strip date patterns like -20250929
-     */
-    _stripDates(normalized) {
-      return normalized
-        .replace(/[.-]20\d{6}(?=[.-]|$)/g, '')
-        .replace(/--+/g, '-')
-        .replace(/[.-]$/, '')
-        .trim();
-    },
-
-    /**
-     * Strip thinking variants like (thinking-minimal), -thinking-32k
-     */
-    _stripThinking(normalized) {
-      return normalized
-        .replace(/\(thinking[^)]*\)/g, '')
-        .replace(/[.-]thinking(-[a-z0-9]+)*$/i, '')
-        .replace(/[.-]thinking$/i, '')
-        .replace(/--+/g, '-')
-        .replace(/[.-]$/, '')
-        .trim();
-    },
-
-    /**
-     * Core matching logic: find best match in a map using prefix/suffix matching.
-     * @param {Map} map - The map to search in
-     * @param {string} searchTerm - The normalized search term
-     * @param {boolean} checkOperators - Whether to check operator-based matching
-     * @returns {any} The matched entry or null
-     */
-    _findMatchInMap(map, searchTerm, checkOperators = false) {
-      // 1. Exact match
-      if (map.has(searchTerm)) {
-        return map.get(searchTerm);
+    _variants(name) {
+      const variants = [];
+      const add = (v) => { if (v && !variants.includes(v)) variants.push(v); };
+      // Arena appends effort levels like "(High)", "(Max)", "(xHigh)" - strip them first
+      const withoutParens = name.replace(/\s*\([^)]*\)/g, ' ').trim();
+      for (const base of [withoutParens, name]) {
+        const n = this.normalizeModelName(base);
+        add(n);
+        add(n.replace(/[.-](preview|beta|latest|v\d+)(\b|$)/gi, '').replace(/[.-]\d{8}(\b|$)/g, ''));
+        add(n.replace(/[.-]20\d{6}(?=[.-]|$)/g, '').replace(/--+/g, '-').replace(/[.-]$/, ''));
+        add(n.replace(/[.-]thinking(-[a-z0-9]+)*$/i, '').replace(/--+/g, '-').replace(/[.-]$/, ''));
       }
+      return variants;
+    },
 
-      // 2. Operator-based matching
-      if (checkOperators) {
-        let operatorMatch = null;
-        let operatorMatchLength = 0;
-        for (const [key, entry] of map) {
-          if (entry.operator === 'includes' && searchTerm.includes(key)) {
-            if (key.length > operatorMatchLength) {
-              operatorMatch = entry;
-              operatorMatchLength = key.length;
-            }
-          }
-          if (entry.operator === 'startsWith' && searchTerm.startsWith(key)) {
-            if (key.length > operatorMatchLength) {
-              operatorMatch = entry;
-              operatorMatchLength = key.length;
-            }
-          }
-        }
-        if (operatorMatch) return operatorMatch;
-      }
+    _findInMap(map, term) {
+      if (map.has(term)) return map.get(term);
 
-      // 3. Prefix matching - search term starts with key
-      let bestMatch = null;
-      let bestMatchLength = 0;
-
+      // Prefix: search term starts with a known key
+      let best = null;
+      let bestLength = 0;
       for (const [key, entry] of map) {
-        if (searchTerm.startsWith(key)) {
-          const charAfterKey = searchTerm[key.length];
-          if (charAfterKey === undefined ||
-            ((charAfterKey === '-' || charAfterKey === '.' || charAfterKey === '/' || charAfterKey === ':') &&
-              !this._isVersionContinuation(searchTerm, key.length, key))) {
-            if (key.length > bestMatchLength) {
-              bestMatch = entry;
-              bestMatchLength = key.length;
-            }
-          }
+        if (!term.startsWith(key)) continue;
+        const next = term[key.length];
+        if ((next === '-' || next === '.' || next === '/' || next === ':') &&
+          !this._isVersionContinuation(term, key.length, key) && key.length > bestLength) {
+          best = entry;
+          bestLength = key.length;
         }
       }
+      if (best) return best;
 
-      if (bestMatch) return bestMatch;
-
-      // 4. Suffix matching - key starts with search term
-      let shortestMatch = null;
-      let shortestMatchLength = Infinity;
-
+      // Suffix: a known key starts with the search term
+      let shortest = null;
+      let shortestLength = Infinity;
       for (const [key, entry] of map) {
-        if (key.startsWith(searchTerm)) {
-          const charAfterNormalized = key[searchTerm.length];
-          if (charAfterNormalized === '-' || charAfterNormalized === '.' || charAfterNormalized === '/' || charAfterNormalized === ':') {
-            if (key.length < shortestMatchLength) {
-              shortestMatch = entry;
-              shortestMatchLength = key.length;
-            }
-          }
+        if (!key.startsWith(term)) continue;
+        const next = key[term.length];
+        if ((next === '-' || next === '.' || next === '/' || next === ':') && key.length < shortestLength) {
+          shortest = entry;
+          shortestLength = key.length;
         }
       }
-
-      return shortestMatch;
+      return shortest;
     },
 
-    /**
-     * Find the best match for a model name in a map.
-     * Tries multiple normalization strategies in order.
-     * @param {Map} map - The map to search in
-     * @param {string} modelName - The original model name
-     * @param {Object} options - Options: { checkOperators: boolean }
-     * @returns {any} The matched entry or null
-     */
-    findMatch(map, modelName, options = {}) {
-      const checkOperators = options.checkOperators || false;
-      const normalized = this.normalizeModelName(modelName);
-
-      // 1. Direct match with normalized name
-      let result = this._findMatchInMap(map, normalized, checkOperators);
-      if (result) return result;
-
-      // 2. Try without common suffixes
-      const withoutSuffix = this._stripSuffixes(normalized);
-      if (withoutSuffix !== normalized) {
-        result = this._findMatchInMap(map, withoutSuffix, checkOperators);
-        if (result) return result;
+    findMatch(map, name, compactMap) {
+      const variants = this._variants(name);
+      for (const variant of variants) {
+        const match = this._findInMap(map, variant);
+        if (match) return match;
       }
-
-      // 3. Try without date patterns
-      const withoutDates = this._stripDates(normalized);
-      if (withoutDates !== normalized && withoutDates.length > 0) {
-        result = this._findMatchInMap(map, withoutDates, checkOperators);
-        if (result) return result;
+      // Last resort: ignore punctuation entirely ("Solar Pro 4" vs "solar-pro4")
+      if (compactMap) {
+        for (const variant of variants) {
+          const match = compactMap.get(compactKey(variant));
+          if (match) return match;
+        }
       }
-
-      // 4. Try without thinking variants
-      const withoutThinking = this._stripThinking(normalized);
-      if (withoutThinking !== normalized && withoutThinking.length > 0) {
-        result = this._findMatchInMap(map, withoutThinking, checkOperators);
-        if (result) return result;
-      }
-
-      // 5. Try stripping BOTH dates AND thinking
-      const withoutDatesAndThinking = this._stripThinking(withoutDates);
-      if (withoutDatesAndThinking !== normalized &&
-        withoutDatesAndThinking !== withoutDates &&
-        withoutDatesAndThinking !== withoutThinking &&
-        withoutDatesAndThinking.length > 0) {
-        result = this._findMatchInMap(map, withoutDatesAndThinking, checkOperators);
-        if (result) return result;
-      }
-
       return null;
     }
   };
 
+  function compactKey(name) {
+    return name.toLowerCase().replace(/[^a-z0-9]/g, '');
+  }
+
   // ============================================
-  // Context Service (Always from OpenRouter)
+  // Arena leaderboard changelog (when each model was added to Arena)
   // ============================================
-  class ContextService {
-    constructor() {
-      this.contextMap = new Map();
-      this.isLoading = false;
-    }
+  // Image and video models are rarely on OpenRouter, but Arena's changelog announces every model
+  // it adds ("November 20, 2026 — Recraft V4.1 Flash has been added to the Text to Image Arena…").
+  // Parsed once and cached for a day.
+  const CHANGELOG_URL = '/company/leaderboard-changelog';
+  const CHANGELOG_CACHE_KEY = 'aplus-changelog-cache';
+  const CHANGELOG_TTL_MS = 24 * 60 * 60 * 1000;
 
-    async initialize() {
-      this.isLoading = true;
+  // keepQualifiers: "Veo 3.1 (Audio, 1080p)" -> "veo 3.1 audio 1080p" instead of "veo 3.1"
+  function changelogKey(name, keepQualifiers = false) {
+    return String(name || '')
+      .toLowerCase()
+      .replace(/\(([^)]*)\)/g, keepQualifiers ? ' $1 ' : ' ')
+      .replace(/[^a-z0-9.]+/g, ' ')
+      .replace(/\.(?![0-9])/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
 
-      await this._fetchContextData();
-      this.isLoading = false;
-    }
+  const ArenaChangelog = {
+    map: new Map(), // changelogKey(name) -> Date first added
+    done: false,
+    lookups: new Map(),
 
-    async _fetchContextData() {
+    async load() {
       try {
-        const response = await fetch(CONFIG.OPENROUTER_URL, { cache: 'no-store' });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-
-        const data = await response.json();
-        this._buildContextMap(data);
-
+        const cached = (await chrome.storage.local.get(CHANGELOG_CACHE_KEY))[CHANGELOG_CACHE_KEY];
+        if (cached && Date.now() - cached.fetchedAt < CHANGELOG_TTL_MS && Array.isArray(cached.entries)) {
+          this._fill(cached.entries);
+        } else {
+          const response = await fetch(CHANGELOG_URL, { credentials: 'same-origin' });
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          const entries = this.parse(await response.text());
+          this._fill(entries);
+          await chrome.storage.local.set({ [CHANGELOG_CACHE_KEY]: { fetchedAt: Date.now(), entries } });
+        }
       } catch (error) {
-        console.error('[LMArena Plus] Failed to fetch context data from OpenRouter:', error);
+        console.warn('[Arena.ai Plus] Failed to load the Arena changelog:', error);
+      } finally {
+        this.done = true;
       }
+    },
+
+    // Returns [[key, isoDate], ...] with the earliest date per model
+    parse(html) {
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+      const dateRe = /^(January|February|March|April|May|June|July|August|September|October|November|December) \d{1,2}, \d{4}$/;
+      const earliest = new Map();
+      for (const p of doc.querySelectorAll('p')) {
+        const dateText = p.textContent.trim();
+        if (!dateRe.test(dateText)) continue;
+        const date = new Date(dateText);
+        if (isNaN(date)) continue;
+        const text = [...p.parentElement.children].filter(el => el !== p).map(el => el.textContent).join(' ');
+        // Split into sentences without breaking version numbers like "4.1"
+        for (const sentence of text.split(/\.(?=\s|[A-Z]|$)/)) {
+          const m = sentence.trim().match(/^(?:New model announcements?:\s*)?(.+?)\s+(?:has|have|as)\s+(?:been\s+)+(?:has been\s+)?(?:added|to)\b/i);
+          if (!m) continue;
+          for (const part of m[1].split(/,\s*|\s+and\s+|\s*&\s*/)) {
+            const key = changelogKey(part.replace(/\bversions?\b/i, ''));
+            if (key.length < 2) continue;
+            const known = earliest.get(key);
+            if (!known || date < known) earliest.set(key, date);
+          }
+        }
+      }
+      return [...earliest].map(([key, date]) => [key, date.toISOString()]);
+    },
+
+    _fill(entries) {
+      this.map = new Map(entries.map(([key, iso]) => [key, new Date(iso)]));
+      this.lookups.clear();
+    },
+
+    // Exact name (with or without its qualifiers), then a family match on a word boundary:
+    // "FLUX.2 [max]" -> "flux.2", and "Dreamina Seedance 2.5 (720p)" -> "dreamina seedance 2.5 720p"
+    get(name) {
+      if (!this.map.size) return null;
+      const full = changelogKey(name, true);
+      const key = changelogKey(name);
+      if (this.lookups.has(full)) return this.lookups.get(full);
+      let result = this.map.get(full) || this.map.get(key) || null;
+      if (!result) {
+        // The changelog names the family ("FLUX.2" for "FLUX.2 [max]") - longest such prefix wins
+        let bestLength = 0;
+        for (const [known, date] of this.map) {
+          if (known.length > bestLength && known.length >= 4 && key.startsWith(`${known} `)) {
+            result = date;
+            bestLength = known.length;
+          }
+        }
+      }
+      if (!result && key.includes(' ')) {
+        // The changelog adds a qualifier ("FLUX 3 Video 20260811" for "FLUX 3 Video") - closest wins
+        let bestLength = Infinity;
+        for (const [known, date] of this.map) {
+          if (known.length < bestLength && known.startsWith(`${key} `)) {
+            result = date;
+            bestLength = known.length;
+          }
+        }
+      }
+      this.lookups.set(full, result);
+      return result;
     }
+  };
 
-    _buildContextMap(data) {
-      const models = data.data || [];
+  const OpenRouterData = {
+    map: new Map(),
+    ready: null,
 
+    load() {
+      if (!this.ready) {
+        this.ready = fetch(OPENROUTER_URL, { cache: 'no-store' })
+          .then(r => {
+            if (!r.ok) throw new Error(`HTTP ${r.status}`);
+            return r.json();
+          })
+          .then(json => this._build(json.data || []))
+          .catch(error => console.warn('[Arena.ai Plus] Failed to load OpenRouter data:', error))
+          .finally(() => { this.done = true; });
+      }
+      return this.ready;
+    },
+
+    done: false,
+
+    _build(models) {
       for (const model of models) {
-        if (!model.id) continue;
-
-        const key = ModelMatcher.normalizeModelName(model.id);
-        const hasExplicitModalities = !!(model.architecture?.input_modalities || model.architecture?.output_modalities);
-        const contextData = {
-          context_length: model.context_length || null,
+        // Skip ":free", ":batch" etc. duplicates of the same model
+        if (!model.id || model.id.includes(':')) continue;
+        const entry = {
           created: model.created || null,
-          input_modalities: model.architecture?.input_modalities || ['text'],
-          output_modalities: model.architecture?.output_modalities || ['text'],
-          hasExplicitModalities: hasExplicitModalities,
-          sourceModelName: model.id
+          contextLength: model.context_length || null,
+          inputModalities: model.architecture?.input_modalities || null,
+          outputModalities: model.architecture?.output_modalities || null,
+          sourceName: model.id
         };
-
-        if (!this.contextMap.has(key)) {
-          this.contextMap.set(key, contextData);
-        }
-
-        const shortKey = key.split('/').pop();
-        if (shortKey && shortKey !== key && !this.contextMap.has(shortKey)) {
-          this.contextMap.set(shortKey, contextData);
-        }
-      }
-    }
-
-    getContext(modelName) {
-      return ModelMatcher.findMatch(this.contextMap, modelName);
-    }
-  }
-
-  // ============================================
-  // Pricing Service (No Caching - Always Fresh)
-  // ============================================
-  class PricingService {
-    constructor() {
-      this.pricingMap = new Map();
-      this.isLoading = false;
-    }
-
-    async initialize() {
-      this.isLoading = true;
-      await this._fetchPricing();
-      this.isLoading = false;
-    }
-
-    async _fetchPricing() {
-      try {
-        const response = await fetch(CONFIG.OPENROUTER_URL, { cache: 'no-store' });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-
-        const data = await response.json();
-        this._buildPricingMap(data);
-
-      } catch (error) {
-        console.error('[LMArena Plus] Failed to fetch pricing from OpenRouter:', error);
-      }
-    }
-
-    _buildPricingMap(data) {
-      this.pricingMap.clear();
-      const models = data.data || [];
-
-      for (const model of models) {
-        if (!model.id || !model.pricing) continue;
-
         const key = ModelMatcher.normalizeModelName(model.id);
-        const promptPrice = parseFloat(model.pricing.prompt) || 0;
-        const completionPrice = parseFloat(model.pricing.completion) || 0;
-
-        const pricing = {
-          input_cost_per_1m: promptPrice * 1000000,
-          output_cost_per_1m: completionPrice * 1000000,
-          sourceModelName: model.id
-        };
-
-        if (!this.pricingMap.has(key)) {
-          this.pricingMap.set(key, pricing);
-        }
-
+        if (!this.map.has(key)) this.map.set(key, entry);
         const shortKey = key.split('/').pop();
-        if (shortKey && shortKey !== key && !this.pricingMap.has(shortKey)) {
-          this.pricingMap.set(shortKey, pricing);
-        }
+        if (shortKey !== key && !this.map.has(shortKey)) this.map.set(shortKey, entry);
+        const compact = compactKey(shortKey);
+        if (!this.compact.has(compact)) this.compact.set(compact, entry);
       }
-    }
+    },
 
-    getPricing(modelName) {
-      return ModelMatcher.findMatch(this.pricingMap, modelName);
+    compact: new Map(),
+    lookups: new Map(),
+
+    get(name) {
+      if (!this.map.size) return null;
+      if (!this.lookups.has(name)) this.lookups.set(name, ModelMatcher.findMatch(this.map, name, this.compact));
+      return this.lookups.get(name);
     }
-  }
+  };
 
   // ============================================
-  // Tooltip Manager
+  // Tooltip
   // ============================================
-  class TooltipManager {
-    constructor() {
-      this.tooltip = null;
-      this.showTimeout = null;
-      this.hideTimeout = null;
-      this.currentElement = null;
-      this.iconUrl = chrome.runtime.getURL('icons/arenaaiplus-icon.svg');
-      this._createTooltip();
-    }
+  const Tooltip = {
+    el: null,
+    showTimer: null,
+    hideTimer: null,
 
-    _createTooltip() {
-      this.tooltip = document.createElement('div');
-      this.tooltip.className = 'lmarena-price-tooltip';
-      document.body.appendChild(this.tooltip);
-    }
+    _ensure() {
+      if (this.el && this.el.isConnected) return;
+      this.el = document.createElement('div');
+      this.el.className = 'lmarena-price-tooltip';
+      document.body.appendChild(this.el);
+    },
 
-    _prepareShow(element) {
-      clearTimeout(this.hideTimeout);
-      const isNewElement = this.currentElement !== element;
-      if (isNewElement) clearTimeout(this.showTimeout);
-      this.currentElement = element;
-      return isNewElement ? CONFIG.TOOLTIP_SHOW_DELAY : 0;
-    }
-
-    _showTooltipContent(element, html, delay) {
-      this.showTimeout = setTimeout(() => {
-        this.tooltip.innerHTML = html;
-        this.tooltip.classList.add('lmarena-price-tooltip--visible');
-        requestAnimationFrame(() => this._positionTooltip(element));
-      }, delay);
-    }
-
-    show(element, pricing) {
-      const delay = this._prepareShow(element);
-      const inputCost = convertCostToUnit(pricing.input_cost_per_1m || 0, currentTokenUnit);
-      const outputCost = convertCostToUnit(pricing.output_cost_per_1m || 0, currentTokenUnit);
-      const sourceModelName = pricing.sourceModelName || 'Unknown model';
-
-      this._showTooltipContent(element, `
+    _header(title) {
+      return `
         <div class="lmarena-price-tooltip__header">
-          <span class="lmarena-price-tooltip__header-title">${sourceModelName}</span>
+          <span class="lmarena-price-tooltip__header-title">${escapeHtml(title)}</span>
           <span class="lmarena-price-tooltip__header-brand">
             <span class="lmarena-price-tooltip__header-brand-text"><em>Arena</em>.ai Plus</span>
-            <img src="${this.iconUrl}" class="lmarena-price-tooltip__header-icon" alt="">
+            <img src="${ICON_URL}" class="lmarena-price-tooltip__header-icon" alt="">
           </span>
-        </div>
-        <div class="lmarena-price-tooltip__breakdown">
-          <div class="lmarena-price-tooltip__row">
-            <span class="lmarena-price-tooltip__label">Input tokens:</span>
-            <span class="lmarena-price-tooltip__value">$${formatCost(inputCost)}</span>
-          </div>
-          <div class="lmarena-price-tooltip__row">
-            <span class="lmarena-price-tooltip__label">Output tokens:</span>
-            <span class="lmarena-price-tooltip__value">$${formatCost(outputCost)}</span>
-          </div>
-        </div>
-        <div class="lmarena-price-tooltip__source">Source: OpenRouter</div>
-      `, delay);
-    }
+        </div>`;
+    },
+
+    show(anchor, html) {
+      this._ensure();
+      clearTimeout(this.hideTimer);
+      clearTimeout(this.showTimer);
+      this.showTimer = setTimeout(() => {
+        this.el.innerHTML = html;
+        this.el.classList.add('lmarena-price-tooltip--visible');
+        requestAnimationFrame(() => this._position(anchor));
+      }, 60);
+    },
 
     hide() {
-      clearTimeout(this.showTimeout);
-      this.hideTimeout = setTimeout(() => {
-        this.tooltip.classList.remove('lmarena-price-tooltip--visible');
-        this.currentElement = null;
-      }, CONFIG.TOOLTIP_HIDE_DELAY);
-    }
+      clearTimeout(this.showTimer);
+      this.hideTimer = setTimeout(() => {
+        if (this.el) this.el.classList.remove('lmarena-price-tooltip--visible');
+      }, 100);
+    },
 
-    showModalities(element, modData) {
-      const delay = this._prepareShow(element);
-      const inputMods = modData.input_modalities || ['text'];
-      const outputMods = modData.output_modalities || ['text'];
+    _position(anchor) {
+      if (!anchor.isConnected) return;
+      const rect = anchor.getBoundingClientRect();
+      const tip = this.el.getBoundingClientRect();
+      const pad = 10;
+      let left = rect.left + rect.width / 2 - tip.width / 2;
+      let top = rect.top - tip.height - 8;
+      left = Math.max(pad, Math.min(left, window.innerWidth - tip.width - pad));
+      if (top < pad) top = rect.bottom + 8;
+      this.el.style.left = `${left}px`;
+      this.el.style.top = `${top}px`;
+    },
 
-      const MODALITY_NAMES = { text: 'Text', image: 'Image', audio: 'Audio', video: 'Video', file: 'File' };
-      const formatRow = (mods) => mods.map(k => MODALITY_NAMES[k] || k).join(', ') || 'None';
+    columnInfo(anchor, key) {
+      const info = COLUMN_TOOLTIPS[key];
+      if (!info) return;
+      this.show(anchor, `${this._header(info.title)}
+        <div class="lmarena-price-tooltip__explanation">${info.description}</div>
+        ${SORT_VALUE[key] ? '<div class="lmarena-price-tooltip__source">Click to sort</div>' : ''}`);
+    },
 
-      this._showTooltipContent(element, `
-        <div class="lmarena-price-tooltip__header">
-          <span class="lmarena-price-tooltip__header-title">Modalities</span>
-          <span class="lmarena-price-tooltip__header-brand">
-            <span class="lmarena-price-tooltip__header-brand-text"><em>Arena</em>.ai Plus</span>
-            <img src="${this.iconUrl}" class="lmarena-price-tooltip__header-icon" alt="">
-          </span>
+    pricing(anchor, model) {
+      const row = (label, value) => `
+          <div class="lmarena-price-tooltip__row">
+            <span class="lmarena-price-tooltip__label">${label}</span>
+            <span class="lmarena-price-tooltip__value">${formatPrice(value)}</span>
+          </div>`;
+      let rows;
+      if (model.unit === 'image') {
+        rows = row('Per image:', model.pricePerImage);
+      } else if (model.unit === 'second') {
+        rows = row('Per second:', model.pricePerSecond);
+      } else {
+        rows = row('Input, per 1M tokens:', model.inputPrice) + row('Output, per 1M tokens:', model.outputPrice);
+      }
+      this.show(anchor, `${this._header(model.name)}
+        <div class="lmarena-price-tooltip__breakdown">${rows}</div>
+        <div class="lmarena-price-tooltip__source">Source: Arena.ai</div>`);
+    },
+
+    bangForBuck(anchor, model, noun = 'task') {
+      const cost = model.cost < 0.1 ? `$${parseFloat(model.cost.toFixed(4))}` : `$${model.cost.toFixed(2)}`;
+      const row = (label, value) => `
+          <div class="lmarena-price-tooltip__row">
+            <span class="lmarena-price-tooltip__label">${label}</span>
+            <span class="lmarena-price-tooltip__value">${value}</span>
+          </div>`;
+      this.show(anchor, `${this._header(model.name)}
+        <div class="lmarena-price-tooltip__breakdown">
+          ${row('Score:', Math.round(model.score).toLocaleString())}
+          ${row(`Cost per ${noun}:`, `${cost}${model.costEstimated ? ' (estimated)' : ''}`)}
+          ${row('Value:', `${Math.max(1, Math.round(model.bfb))} / 100`)}
         </div>
-        <div class="lmarena-price-tooltip__explanation">
-          Shows which data types this model can process and generate
-        </div>
+        <div class="lmarena-price-tooltip__explanation">100 = best value on this leaderboard. Quality (how close to #1) counts more than cost.</div>
+        <div class="lmarena-price-tooltip__source">Source: Arena.ai ${model.costEstimated ? 'list price × typical usage' : `median cost per ${noun}`}</div>`);
+    },
+
+    modalities(anchor, info) {
+      const names = { text: 'Text', image: 'Image', audio: 'Audio', video: 'Video', file: 'File' };
+      const list = (mods) => mods.map(m => names[m] || m).join(', ') || 'None';
+      this.show(anchor, `${this._header('Modalities')}
         <div class="lmarena-price-tooltip__breakdown">
           <div class="lmarena-price-tooltip__row">
             <span class="lmarena-price-tooltip__label">Input:</span>
-            <span class="lmarena-price-tooltip__value">${formatRow(inputMods)}</span>
+            <span class="lmarena-price-tooltip__value">${escapeHtml(list(info.inputModalities))}</span>
           </div>
           <div class="lmarena-price-tooltip__row">
             <span class="lmarena-price-tooltip__label">Output:</span>
-            <span class="lmarena-price-tooltip__value">${formatRow(outputMods)}</span>
+            <span class="lmarena-price-tooltip__value">${escapeHtml(list(info.outputModalities))}</span>
           </div>
         </div>
-        <div class="lmarena-price-tooltip__source">Source: OpenRouter</div>
-      `, delay);
+        <div class="lmarena-price-tooltip__source">Source: OpenRouter (${escapeHtml(info.sourceName)})</div>`);
     }
-
-    _positionTooltip(element) {
-      if (!element || !element.isConnected) return;
-
-      const rect = element.getBoundingClientRect();
-      const tooltipRect = this.tooltip.getBoundingClientRect();
-
-      let left = rect.left + (rect.width / 2) - (tooltipRect.width / 2);
-      let top = rect.top - tooltipRect.height - 8;
-
-      const padding = 10;
-      if (left < padding) left = padding;
-      if (left + tooltipRect.width > window.innerWidth - padding) {
-        left = window.innerWidth - tooltipRect.width - padding;
-      }
-      if (top < padding) top = rect.bottom + 8;
-
-      this.tooltip.style.left = `${left}px`;
-      this.tooltip.style.top = `${top}px`;
-    }
-
-    showHeaderInfo(element, columnType) {
-      const delay = this._prepareShow(element);
-      const info = COLUMN_TOOLTIPS[columnType];
-      if (!info) return;
-
-      this._showTooltipContent(element, `
-        <div class="lmarena-price-tooltip__header">
-          <span class="lmarena-price-tooltip__header-title">${info.title}</span>
-          <span class="lmarena-price-tooltip__header-brand">
-            <span class="lmarena-price-tooltip__header-brand-text"><em>Arena</em>.ai Plus</span>
-            <img src="${this.iconUrl}" class="lmarena-price-tooltip__header-icon" alt="">
-          </span>
-        </div>
-        <div class="lmarena-price-tooltip__explanation">${info.description}</div>
-        <div class="lmarena-price-tooltip__source">Click to sort (where available)</div>
-      `, delay);
-    }
-  }
-
-  // ============================================
-  // Sort Manager
-  // ============================================
-  const SORT_ICONS = {
-    default: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lmarena-sort-icon"><path d="m21 16-4 4-4-4"></path><path d="M17 20V4"></path><path d="m3 8 4-4 4 4"></path><path d="M7 4v16"></path></svg>`,
-    asc: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lmarena-sort-icon lmarena-sort-icon--active"><path d="m5 12 7-7 7 7"></path><path d="M12 19V5"></path></svg>`,
-    desc: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lmarena-sort-icon lmarena-sort-icon--active"><path d="M12 5v14"></path><path d="m19 12-7 7-7-7"></path></svg>`
   };
 
-  class SortManager {
-    constructor() {
-      this.currentColumn = null; // 'pricing', 'bfb', 'ctx', 'mod', or null
-      this.currentDirection = null; // 'asc', 'desc', or null
-      this.headerButtons = new Map(); // columnType -> button element
-      this._setupNativeSortListener();
-    }
+  // ============================================
+  // Sorting (via CSS order, so React's DOM stays untouched)
+  // ============================================
+  const SORT_ICONS = {
+    none: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21 16-4 4-4-4"/><path d="M17 20V4"/><path d="m3 8 4-4 4 4"/><path d="M7 4v16"/></svg>',
+    asc: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></svg>',
+    desc: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></svg>'
+  };
 
-    _setupNativeSortListener() {
-      // Listen for clicks on native headers to clear our sort
-      document.addEventListener('click', (e) => {
-        const button = e.target.closest('button');
-        if (!button) return;
+  const SORT_VALUE = {
+    pricing: li => li._aplusModel ? priceSortValue(li._aplusModel) : null,
+    context: li => li._aplusContext ?? null,
+    'bang-for-buck': li => li._aplusModel?.bfb ?? null,
+    'model-age': li => li._aplusAge ?? null
+  };
 
-        const th = button.closest('th');
-        if (!th) return;
+  // First click sorts the useful way round: cheapest / newest first, but biggest context / best value first
+  const FIRST_SORT_DIRECTION = { context: 'desc', 'bang-for-buck': 'desc' };
 
-        // Check if this is a native header (not our injected ones)
-        if (th.classList.contains('lmarena-price-header') ||
-          th.classList.contains('lmarena-bfb-header') ||
-          th.classList.contains('lmarena-age-header') ||
-          th.classList.contains('lmarena-ctx-header') ||
-          th.classList.contains('lmarena-mod-header')) {
-          return;
-        }
+  function tokenPriceSum(model) {
+    if (model.inputPrice == null || model.outputPrice == null) return null;
+    return model.inputPrice + model.outputPrice;
+  }
 
-        // A native header was clicked, clear our sort state
-        this.clearSort();
-      }, true);
-    }
+  // The model's price in its leaderboard's main unit (see ArenaData.parse), or null
+  function priceSortValue(model) {
+    if (model.unit === 'image') return model.pricePerImage > 0 ? model.pricePerImage : null;
+    if (model.unit === 'second') return model.pricePerSecond > 0 ? model.pricePerSecond : null;
+    return tokenPriceSum(model);
+  }
 
-    registerHeader(columnType, button) {
-      const oldButton = this.headerButtons.get(columnType);
+  function priceHeader(data) {
+    if (data.unit === 'image') return 'Price per image';
+    if (data.unit === 'second') return 'Price per second';
+    return 'Price $/M in / out';
+  }
 
-      // If new button is different from old, reset sort state for this column
-      if (oldButton && oldButton !== button) {
-        // Clear sort state when buttons change (table was replaced)
-        if (this.currentColumn === columnType) {
-          this.currentColumn = null;
-          this.currentDirection = null;
-        }
-      }
+  const Sorter = {
+    column: null,
+    direction: null, // 'desc' | 'asc' | null
 
-      this.headerButtons.set(columnType, button);
-      this._updateButtonIcon(button, 'default');
-    }
-
-    toggleSort(columnType) {
-      let newDirection;
-
-      if (this.currentColumn === columnType) {
-        // Cycle: desc -> asc -> null
-        if (this.currentDirection === 'desc') {
-          newDirection = 'asc';
-        } else if (this.currentDirection === 'asc') {
-          newDirection = null;
-        } else {
-          newDirection = 'desc';
-        }
+    toggle(column) {
+      const first = FIRST_SORT_DIRECTION[column] || 'asc';
+      if (this.column !== column) {
+        this.column = column;
+        this.direction = first;
+      } else if (this.direction === first) {
+        this.direction = this.direction === 'desc' ? 'asc' : 'desc';
       } else {
-        // New column, start with descending (highest first)
-        newDirection = 'desc';
+        this.column = null;
+        this.direction = null;
       }
+      if (this.column) this.expandLists();
+      this.applyAll();
+    },
 
-      // Reset all buttons to default
-      for (const [type, btn] of this.headerButtons) {
-        this._updateButtonIcon(btn, 'default');
+    // Arena only renders the top 15 until "View all" is clicked - sorting just those would hide the real winners.
+    expandLists() {
+      for (const board of findBoards()) {
+        const scope = board.container.closest('section') || board.container.parentElement;
+        const viewAll = [...(scope?.querySelectorAll('button') || [])].find(b => b.textContent.trim() === 'View all');
+        if (viewAll) viewAll.click();
       }
+    },
 
-      if (newDirection) {
-        this.currentColumn = columnType;
-        this.currentDirection = newDirection;
-        const button = this.headerButtons.get(columnType);
-        if (button) {
-          this._updateButtonIcon(button, newDirection);
-        }
-        this._sortTable(columnType, newDirection);
-      } else {
-        this.currentColumn = null;
-        this.currentDirection = null;
-        this._restoreOriginalOrder();
-      }
-    }
-
-    clearSort() {
-      if (this.currentColumn) {
-        this.currentColumn = null;
-        this.currentDirection = null;
-        for (const [type, btn] of this.headerButtons) {
-          // Only update buttons that are still connected to DOM
-          if (btn && btn.isConnected) {
-            this._updateButtonIcon(btn, 'default');
-          }
-        }
-        // Don't restore order - native sort will handle it
-      }
-    }
-
-    // Reset all state (call when table content is fully replaced)
     reset() {
-      this.currentColumn = null;
-      this.currentDirection = null;
-      this.headerButtons.clear();
-    }
+      this.column = null;
+      this.direction = null;
+    },
 
-    _updateButtonIcon(button, state) {
-      // Check if button is still in DOM
-      if (!button || !button.isConnected) return;
+    applyAll() {
+      for (const board of findBoards()) this.apply(board);
+    },
 
-      const iconContainer = button.querySelector('.lmarena-sort-icon-container');
-      if (iconContainer) {
-        iconContainer.innerHTML = SORT_ICONS[state] || SORT_ICONS.default;
+    apply(board) {
+      const rows = [...board.ol.children].filter(li => li.tagName === 'LI');
+      if (!this.column) {
+        if (board.ol.classList.contains('aplus-sorted')) {
+          board.ol.classList.remove('aplus-sorted');
+          rows.forEach(li => li.style.removeProperty('order'));
+        }
+      } else {
+        const getValue = SORT_VALUE[this.column];
+        const sign = this.direction === 'asc' ? 1 : -1;
+        const sorted = rows
+          .map((li, index) => ({ li, index, value: getValue(li) }))
+          .sort((a, b) => {
+            if (a.value == null && b.value == null) return a.index - b.index;
+            if (a.value == null) return 1;
+            if (b.value == null) return -1;
+            return (a.value - b.value) * sign || a.index - b.index;
+          });
+        board.ol.classList.add('aplus-sorted');
+        sorted.forEach(({ li }, order) => li.style.setProperty('order', String(order)));
       }
-    }
-
-    _sortTable(columnType, direction) {
-      const tables = document.querySelectorAll('table');
-
-
-      tables.forEach((table, tableIdx) => {
-        const tbody = table.querySelector('tbody');
-        if (!tbody) {
-
-          return;
-        }
-
-        const rows = Array.from(tbody.querySelectorAll('tr'));
-        if (rows.length === 0) {
-
-          return;
-        }
-
-        // Store original order if not already stored
-        rows.forEach((row, idx) => {
-          if (row._lmarenaOriginalIndex === undefined) {
-            row._lmarenaOriginalIndex = idx;
-          }
-        });
-
-        // Get the sort value property name based on column type
-        const valueKey = this._getValueKey(columnType);
-
-
-        // Sort rows
-        rows.sort((a, b) => {
-          const aVal = a[valueKey];
-          const bVal = b[valueKey];
-
-          // Handle null/undefined - push to end
-          if (aVal == null && bVal == null) return 0;
-          if (aVal == null) return 1;
-          if (bVal == null) return -1;
-
-          const diff = aVal - bVal;
-          return direction === 'asc' ? diff : -diff;
-        });
-
-        // Re-append rows in sorted order
-        rows.forEach(row => tbody.appendChild(row));
-
+      board.header.querySelectorAll('.aplus-sort').forEach(button => {
+        const state = button.dataset.column === this.column ? this.direction : 'none';
+        if (button.dataset.state === state) return; // avoid DOM churn (it would retrigger the observer)
+        button.dataset.state = state;
+        button.classList.toggle('aplus-sort--active', state !== 'none');
+        button.querySelector('.aplus-sort__icon').innerHTML = SORT_ICONS[state];
       });
     }
+  };
 
-    _restoreOriginalOrder() {
-      const tables = document.querySelectorAll('table');
-
-      tables.forEach(table => {
-        const tbody = table.querySelector('tbody');
-        if (!tbody) return;
-
-        const rows = Array.from(tbody.querySelectorAll('tr'));
-        if (rows.length === 0) return;
-
-        // Sort by original index
-        rows.sort((a, b) => {
-          const aIdx = a._lmarenaOriginalIndex ?? 0;
-          const bIdx = b._lmarenaOriginalIndex ?? 0;
-          return aIdx - bIdx;
-        });
-
-        // Re-append rows in original order
-        rows.forEach(row => tbody.appendChild(row));
-      });
+  // ============================================
+  // Leaderboard list injection
+  // ============================================
+  // Arena renders each leaderboard as: <div class="flex flex-col"> <div>header spans</div> <ol><li>row spans</li>…</ol> </div>
+  function findBoards() {
+    const boards = [];
+    for (const ol of document.querySelectorAll('ol')) {
+      const header = ol.previousElementSibling;
+      if (!header || header.tagName !== 'DIV') continue;
+      const first = header.firstElementChild;
+      if (!first || !/^(model|lab)\s+ranking$/i.test(first.textContent.trim())) continue;
+      boards.push({ ol, header, container: ol.parentElement });
     }
+    return boards;
+  }
 
-    _getValueKey(columnType) {
-      switch (columnType) {
-        case 'pricing': return '_lmarenaPlusPricing';
-        case 'bfb': return '_lmarenaPlusBfb';
-        case 'age': return '_lmarenaPlusAge';
-        case 'ctx': return '_lmarenaPlusCtx';
-        case 'mod': return '_lmarenaPlusMod';
-        default: return '_lmarenaPlusPricing';
-      }
+  function applyVisibility(board) {
+    const hidden = Object.keys(columnVisibility).filter(key => columnVisibility[key] === false).join(' ');
+    if (board.container.getAttribute('data-aplus-hidden') !== hidden) {
+      board.container.setAttribute('data-aplus-hidden', hidden);
     }
   }
 
-  // ============================================
-  // Column Injector
-  // ============================================
-  class ColumnInjector {
-    constructor(pricingService, contextService, tooltipManager, loadingManager, sortManager) {
-      this.pricingService = pricingService;
-      this.contextService = contextService;
-      this.tooltipManager = tooltipManager;
-      this.loadingManager = loadingManager;
-      this.sortManager = sortManager;
-      this.processedTables = new WeakSet();
-      this.injectedBfbCells = [];
-      this.injectedAgeCells = [];
-      this.injectedModalitiesCells = [];
-    }
+  function headerTextClasses(header) {
+    // Reuse the typography of Arena's own column headers
+    const native = header.children[2] || header.children[1];
+    if (!native) return '';
+    return [...native.classList]
+      .filter(c => !/^(hidden|block|flex|shrink|grow|min-w|max-w|w-)/.test(c) && !c.startsWith('@'))
+      .join(' ');
+  }
 
-    injectIntoTable(table, showLoading = false) {
-      const headerRow = this._findHeaderRow(table);
-      if (!headerRow) return 0;
-
-      const modelColumnIndex = this._findModelColumnIndex(headerRow);
-      if (modelColumnIndex === -1) return 0;
-
-      const arenaScoreColumnIndex = this._findArenaScoreColumnIndex(headerRow);
-
-      // Check if our headers are actually present in the header row
-      // LMArena may keep the table element but replace header content, so check DOM directly
-      const hasOurHeaders = headerRow.querySelector('.lmarena-bfb-header, .lmarena-age-header, .lmarena-mod-header');
-
-      if (!hasOurHeaders) {
-        // Mark table if not already marked
-        if (!table.hasAttribute(CONFIG.COLUMN_MARKER)) {
-          table.setAttribute(CONFIG.COLUMN_MARKER, 'true');
-          this.processedTables.add(table);
-        }
-        // Only inject Plus-exclusive columns when there is enough space
-        if (!isPlainLeaderboard()) {
-          this._injectBfbHeader(headerRow, showLoading);
-          this._injectModelAgeHeader(headerRow, showLoading);
-          this._injectModalitiesHeader(headerRow, showLoading);
-        }
-
-        // Copy sticky/background styles from native headers so ours scroll correctly
-        this._matchNativeHeaderStyles(headerRow);
-
-        // Switch to auto-sizing columns + horizontal scroll
-        this._makeTableScrollable(table);
+  function injectHeader(board) {
+    if (board.header.querySelector('.aplus-col')) return;
+    const textClasses = headerTextClasses(board.header);
+    for (const column of PLUS_COLUMNS) {
+      const span = document.createElement('span');
+      span.className = `aplus-col aplus-col--${column.key} aplus-head ${textClasses}`;
+      if (SORT_VALUE[column.key]) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'aplus-sort';
+        button.dataset.column = column.key;
+        button.innerHTML = `<span class="aplus-sort__label"></span><span class="aplus-sort__icon">${SORT_ICONS.none}</span>`;
+        button.querySelector('.aplus-sort__label').textContent = column.header;
+        button.addEventListener('click', () => Sorter.toggle(column.key));
+        span.appendChild(button);
+      } else {
+        span.textContent = column.header;
       }
-
-      return this._processUnprocessedRows(table, modelColumnIndex, arenaScoreColumnIndex, showLoading);
+      span.addEventListener('mouseenter', () => Tooltip.columnInfo(span, column.key));
+      span.addEventListener('mouseleave', () => Tooltip.hide());
+      board.header.appendChild(span);
     }
+  }
 
-    // Check if a th is one of our injected headers
-    _isInjectedHeader(th) {
-      return th.classList.contains('lmarena-bfb-header') ||
-        th.classList.contains('lmarena-age-header') ||
-        th.classList.contains('lmarena-mod-header') ||
-        (th.hasAttribute && th.hasAttribute(CONFIG.COLUMN_MARKER));
+  // Model key from the row's "/models/<key>" link (absent in Labs view)
+  function rowLinkKey(li) {
+    const link = li.querySelector('a[href*="/models/"]');
+    return link ? link.getAttribute('href').split(/[?#]/)[0].split('/').filter(Boolean).pop() : null;
+  }
+
+  // Text of the row's innermost elements, excluding our own cells
+  function rowLeafTexts(li) {
+    return [...li.querySelectorAll('a, span')]
+      .filter(el => el.children.length === 0 && !el.closest('.aplus-col'))
+      .map(el => el.textContent.trim())
+      .filter(Boolean);
+  }
+
+  // The score Arena shows in the row's second column (e.g. "1,487" or "85.2")
+  function rowScore(li) {
+    const match = (li.children[1]?.textContent || '').match(/-?\d[\d,]*(\.\d+)?/);
+    return match ? parseFloat(match[0].replace(/,/g, '')) : null;
+  }
+
+  // The rank badge at the start of the row
+  function rowRank(li) {
+    const badge = li.querySelector('[data-share-rank]');
+    const rank = badge ? parseInt(badge.textContent, 10) : NaN;
+    return Number.isNaN(rank) ? null : rank;
+  }
+
+  function findRowModel(li, board) {
+    const key = rowLinkKey(li);
+    if (key && board.byKey.has(key)) return board.byKey.get(key);
+    // Labs view has no model links - match the model's display name instead
+    for (const text of rowLeafTexts(li)) {
+      const model = board.byName.get(normalizeDisplayName(text));
+      if (model) return model;
     }
+    return null;
+  }
 
-    // Copy native <th> classes onto our injected headers so they match exactly
-    _matchNativeHeaderStyles(headerRow) {
-      const allThs = Array.from(headerRow.querySelectorAll('th'));
-      const nativeTh = allThs.find(
-        (th, i) => i > 0 && i < allThs.length - 1 && !this._isInjectedHeader(th)
-      ) || allThs.find(th => !this._isInjectedHeader(th));
-      if (!nativeTh) return;
-
-      const nativeClasses = Array.from(nativeTh.classList);
-      const nativeButton = nativeTh.querySelector('button');
-      const nativeButtonClasses = nativeButton ? Array.from(nativeButton.classList) : [];
-
-      headerRow.querySelectorAll(
-        '.lmarena-bfb-header, .lmarena-age-header, .lmarena-mod-header'
-      ).forEach(th => {
-        for (const cls of nativeClasses) {
-          if (!cls.includes('rounded') && !cls.startsWith('border') &&
-            !cls.startsWith('w-') && !cls.startsWith('min-w') && !cls.startsWith('max-w') &&
-            !cls.startsWith('px-') && !cls.startsWith('py-') && !cls.match(/^p-\d/)) {
-            th.classList.add(cls);
-          }
-        }
-        // Apply font-medium and text-xs at the th level so ALL headers
-        // match native styling, regardless of having a sort button
-        th.classList.remove('font-normal');
-        th.classList.add('font-medium', 'text-xs');
+  function injectRow(li, data) {
+    let cells = li._aplusCells;
+    if (!cells || !cells.pricing.isConnected) {
+      cells = {};
+      for (const column of PLUS_COLUMNS) {
+        const span = document.createElement('span');
+        span.className = `aplus-col aplus-col--${column.key} aplus-cell`;
+        li.appendChild(span);
+        cells[column.key] = span;
+      }
+      cells.pricing.addEventListener('mouseenter', () => {
+        if (li._aplusModel && priceSortValue(li._aplusModel) != null) Tooltip.pricing(cells.pricing, li._aplusModel);
       });
-    }
-
-    // ── Auto-fit + Horizontal Scroll ──────────────────────────────────
-    // Switches the table to auto layout so every column sizes to its
-    // content, and makes the container horizontally scrollable when the
-    // columns don't fit (e.g. when the filter sidebar is open).
-    _makeTableScrollable(table) {
-      // Already processed?
-      if (table.dataset.lmarenaScrollable) return;
-      table.dataset.lmarenaScrollable = 'true';
-
-      // 1. Switch from fixed to auto layout so columns size to content
-      table.style.setProperty('table-layout', 'auto', 'important');
-
-      // 2. Make the closest scrollable ancestor (or parent) horizontally scrollable
-      const container = table.parentElement;
-      if (container) {
-        container.style.setProperty('overflow-x', 'auto', 'important');
-      }
-
-      // 3. Ensure all cells use nowrap so auto-layout can measure true content width
-      table.style.setProperty('white-space', 'nowrap', 'important');
-    }
-
-
-    _processUnprocessedRows(table, modelColumnIndex, arenaScoreColumnIndex, showLoading) {
-      const rows = table.querySelectorAll('tbody tr, tr');
-      let newRowCount = 0;
-
-      rows.forEach(row => {
-        if (row.querySelector('th')) return;
-        if (row.hasAttribute(CONFIG.ROW_MARKER)) return;
-
-        newRowCount++;
-        row.setAttribute(CONFIG.ROW_MARKER, 'true');
-
-        if (!isPlainLeaderboard()) {
-          this._injectBfbCell(row, modelColumnIndex, arenaScoreColumnIndex, showLoading);
-          this._injectModelAgeCell(row, modelColumnIndex, showLoading);
-          this._injectModalitiesCell(row, modelColumnIndex, showLoading);
-        }
+      cells.pricing.addEventListener('mouseleave', () => Tooltip.hide());
+      cells.modalities.addEventListener('mouseenter', () => {
+        if (li._aplusOpenRouter?.inputModalities) Tooltip.modalities(cells.modalities, li._aplusOpenRouter);
       });
-
-      return newRowCount;
-    }
-
-    updateAllCells() {
-      // Update Bang for Buck cells
-      for (const cellData of this.injectedBfbCells) {
-        const { cell, modelName, arenaScore, rank } = cellData;
-
-        if (!cell.isConnected) continue;
-
-        cell.classList.remove('lmarena-bfb-cell--loading');
-        this._updateBfbCellContent(cell, modelName, arenaScore, rank);
-      }
-
-      // Add medal emojis to top 3 BfB cells per table
-      this._addBfbMedals();
-
-      // Update Model Age cells
-      for (const cellData of this.injectedAgeCells) {
-        const { cell, modelName } = cellData;
-
-        if (!cell.isConnected) continue;
-
-        cell.classList.remove('lmarena-age-cell--loading');
-        this._updateModelAgeCellContent(cell, modelName);
-      }
-
-      // Update Modalities cells
-      for (const cellData of this.injectedModalitiesCells) {
-        const { cell, modelName } = cellData;
-
-        if (!cell.isConnected) continue;
-
-        cell.classList.remove('lmarena-mod-cell--loading');
-        this._updateModalitiesCellContent(cell, modelName);
-      }
-    }
-
-    _addBfbMedals() {
-      const MEDALS = ['🥇', '🥈', '🥉'];
-      const MEDAL_REGEX = /^(?:🥇|🥈|🥉)\s*/u;
-
-      // Group BfB cells by their parent table
-      const tableGroups = new Map();
-
-      for (const cellData of this.injectedBfbCells) {
-        const { cell } = cellData;
-        if (!cell.isConnected) continue;
-
-        const table = cell.closest('table');
-        if (!table) continue;
-
-        const row = cell.closest('tr');
-        const bfbValue = row?._lmarenaPlusBfb;
-
-        // Strip any existing medal from this cell first
-        const valueSpan = cell.querySelector('.lmarena-bfb-value');
-        if (valueSpan) {
-          valueSpan.innerHTML = valueSpan.innerHTML.replace(MEDAL_REGEX, '');
-        }
-
-        // Only consider cells with valid BfB values
-        if (bfbValue !== null && bfbValue !== undefined && !isNaN(bfbValue)) {
-          if (!tableGroups.has(table)) {
-            tableGroups.set(table, []);
-          }
-          tableGroups.get(table).push({ cell, value: bfbValue });
-        }
-      }
-
-      // For each table, find top 3 and add medals
-      for (const [table, cells] of tableGroups) {
-        // Sort by BfB value descending
-        cells.sort((a, b) => b.value - a.value);
-
-        // Add medals to top 3
-        for (let i = 0; i < Math.min(3, cells.length); i++) {
-          const { cell } = cells[i];
-          const valueSpan = cell.querySelector('.lmarena-bfb-value');
-          if (valueSpan) {
-            // Prepend medal emoji
-            valueSpan.innerHTML = `${MEDALS[i]} ${valueSpan.innerHTML}`;
-          }
-        }
-      }
-    }
-
-    setAllCellsLoading() {
-      const bfbCells = this.injectedBfbCells.filter(c => c.cell.isConnected).map(c => c.cell);
-      const ageCells = this.injectedAgeCells.filter(c => c.cell.isConnected).map(c => c.cell);
-      const modCells = this.injectedModalitiesCells.filter(c => c.cell.isConnected).map(c => c.cell);
-      this.loadingManager.setLoading(bfbCells, true, 'bfb');
-      this.loadingManager.setLoading(ageCells, true, 'age');
-      this.loadingManager.setLoading(modCells, true, 'mod');
-    }
-
-    clearAllInjections() {
-      document.querySelectorAll(`[${CONFIG.COLUMN_MARKER}]`).forEach(el => {
-        el.removeAttribute(CONFIG.COLUMN_MARKER);
+      cells.modalities.addEventListener('mouseleave', () => Tooltip.hide());
+      cells['bang-for-buck'].addEventListener('mouseenter', () => {
+        if (li._aplusModel?.bfb != null) Tooltip.bangForBuck(cells['bang-for-buck'], li._aplusModel, li._aplusTaskNoun);
       });
-      document.querySelectorAll(`[${CONFIG.ROW_MARKER}]`).forEach(el => {
-        el.removeAttribute(CONFIG.ROW_MARKER);
-      });
-      // Reset scrollable marker so _makeTableScrollable re-runs after navigation
-      document.querySelectorAll('table[data-lmarena-scrollable]').forEach(el => {
-        delete el.dataset.lmarenaScrollable;
-      });
-      document.querySelectorAll('.lmarena-bfb-header, .lmarena-bfb-cell, .lmarena-age-header, .lmarena-age-cell, .lmarena-mod-header, .lmarena-mod-cell').forEach(el => {
-        el.remove();
-      });
-      this.injectedBfbCells = [];
-      this.injectedAgeCells = [];
-      this.injectedModalitiesCells = [];
-      this.processedTables = new WeakSet();
+      cells['bang-for-buck'].addEventListener('mouseleave', () => Tooltip.hide());
+      li._aplusCells = cells;
+      li._aplusRendered = null;
     }
 
-    _findHeaderRow(table) {
-      const thead = table.querySelector('thead tr');
-      if (thead) return thead;
+    const model = findRowModel(li, data);
+    const openRouter = model ? OpenRouterData.get(model.name) : null;
+    const added = model ? ArenaChangelog.get(model.name) : null;
+    const signature = [
+      model?.key, model ? data.medals.get(model.key) : '',
+      openRouter ? openRouter.sourceName : OpenRouterData.map.size,
+      added ? added.getTime() : ArenaChangelog.map.size
+    ].join('|');
+    if (li._aplusRendered === signature) return;
+    li._aplusRendered = signature;
+    li._aplusModel = model;
+    li._aplusOpenRouter = openRouter;
+    li._aplusTaskNoun = data.taskNoun;
 
-      const firstRow = table.querySelector('tr');
-      if (firstRow && firstRow.querySelector('th')) return firstRow;
+    renderPricing(cells.pricing, model);
+    renderBangForBuck(cells['bang-for-buck'], model, data);
+    li._aplusContext = renderContext(cells.context, model, openRouter);
+    li._aplusAge = renderAge(cells['model-age'], openRouter, added);
+    renderModalities(cells.modalities, openRouter);
+  }
 
+  function setNa(cell, text = '—') {
+    cell.textContent = text;
+    cell.classList.add('aplus-cell--na');
+  }
+
+  function renderPricing(cell, model) {
+    cell.classList.remove('aplus-cell--na');
+    if (!model || priceSortValue(model) == null) return setNa(cell);
+    if (model.unit === 'token') {
+      cell.innerHTML = `<span class="aplus-price">${formatPrice(model.inputPrice)}<span class="aplus-price__sep"> / </span>${formatPrice(model.outputPrice)}</span>`;
+    } else {
+      cell.textContent = formatPrice(priceSortValue(model));
+    }
+  }
+
+  function renderBangForBuck(cell, model, data) {
+    cell.classList.remove('aplus-cell--na');
+    if (!model || model.bfb == null) return setNa(cell);
+    const medal = data.medals.get(model.key);
+    cell.textContent = `${medal ? medal + ' ' : ''}${Math.max(1, Math.round(model.bfb))}`;
+  }
+
+  function formatTokens(tokens) {
+    if (tokens >= 1e6) return `${parseFloat((tokens / 1e6).toFixed(tokens % 1e6 ? 1 : 0))}M`;
+    if (tokens >= 1e3) return `${Math.round(tokens / 1e3)}K`;
+    return String(tokens);
+  }
+
+  // Context window from Arena's own data, or OpenRouter's when Arena has none
+  function renderContext(cell, model, info) {
+    cell.classList.remove('aplus-cell--na');
+    cell.removeAttribute('title');
+    const fromArena = model?.contextLength > 0;
+    const tokens = fromArena ? model.contextLength : info?.contextLength;
+    if (!(tokens > 0)) {
+      setNa(cell, fromArena || OpenRouterData.done ? '—' : '…');
       return null;
     }
+    cell.textContent = formatTokens(tokens);
+    cell.title = `${tokens.toLocaleString()} tokens · source: ${fromArena ? 'Arena.ai' : 'OpenRouter'}`;
+    return tokens;
+  }
 
-    _findModelColumnIndex(headerRow) {
-      const cells = headerRow.querySelectorAll('th, td');
-      const labsView = isLabsView();
-
-      for (let i = 0; i < cells.length; i++) {
-        const text = cells[i].textContent.toLowerCase().trim();
-        // In Labs view, the "Lab" column contains the lab name + best model
-        if (labsView && text === 'lab') {
-          return i;
-        }
-        if (!labsView && (text === 'model' || text === 'model name' || text.includes('model'))) {
-          return i;
-        }
-      }
-
-      return cells.length > 0 ? 0 : -1;
+  // Age from the earliest known date: release on OpenRouter, or being added to Arena's leaderboards
+  function renderAge(cell, info, added) {
+    cell.classList.remove('aplus-cell--na');
+    cell.removeAttribute('title');
+    const sources = [];
+    if (info?.created) sources.push({ date: new Date(info.created * 1000), label: 'Released on OpenRouter' });
+    if (added) sources.push({ date: added, label: 'Added to Arena' });
+    if (!sources.length) {
+      const loading = !OpenRouterData.done || !ArenaChangelog.done;
+      setNa(cell, loading ? '…' : '—');
+      return null;
     }
+    const earliest = sources.reduce((a, b) => (b.date < a.date ? b : a));
+    const days = Math.max(0, Math.floor((Date.now() - earliest.date.getTime()) / 86400000));
+    cell.textContent = days === 1 ? '1 day' : `${days} days`;
+    cell.title = sources.map(s => `${s.label}: ${s.date.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })}`).join('\n');
+    return days;
+  }
 
+  const MODALITY_ICONS = ['text', 'image', 'audio', 'video'];
 
-    _findArenaScoreColumnIndex(headerRow) {
-      const cells = headerRow.querySelectorAll('th, td');
+  function renderModalities(cell, info) {
+    cell.classList.remove('aplus-cell--na');
+    if (!info || !info.inputModalities) return setNa(cell, OpenRouterData.done ? '—' : '…');
+    const row = (mods, kind) => MODALITY_ICONS.map(key => {
+      const on = mods.includes(key);
+      const label = `${key[0].toUpperCase()}${key.slice(1)} ${kind}: ${on ? 'yes' : 'no'}`;
+      return `<img src="${chrome.runtime.getURL(`icons/${key}.svg`)}" class="aplus-mod ${on ? 'aplus-mod--on' : 'aplus-mod--off'}" alt="${label}" title="${label}">`;
+    }).join('');
+    cell.innerHTML = `<span class="aplus-mods"><span class="aplus-mods__row">${row(info.inputModalities, 'input')}</span><span class="aplus-mods__row">${row(info.outputModalities || ['text'], 'output')}</span></span>`;
+  }
 
-      for (let i = 0; i < cells.length; i++) {
-        const text = cells[i].textContent.toLowerCase().trim();
-        // Look for Arena Score, Elo, or Score columns
-        if (text === 'arena score' || text === 'elo' || text === 'score' ||
-          text.includes('arena') || text.includes('elo') || text.includes('score')) {
-          return i;
-        }
-      }
+  // ============================================
+  // "Columns" menu next to Arena's Filters button
+  // ============================================
+  const ColumnsMenu = {
+    button: null,
+    panel: null,
 
-      return -1;
-    }
-
-    _injectHeader(headerRow, showLoading) {
-      if (headerRow.querySelector('.lmarena-price-header')) return;
-
-      const th = document.createElement('th');
-      th.className = 'lmarena-price-header';
-
-      // Create sortable button with dynamic label
+    ensureButton() {
+      if (this.button && this.button.isConnected) return;
+      // Sit next to Arena's Filters button; agent leaderboards have no Filters, so use License there
+      const buttons = [...document.querySelectorAll('button')];
+      const anchor = buttons.find(b => b.textContent.trim() === 'Filters') ||
+        buttons.find(b => b.textContent.trim() === 'License');
+      if (!anchor || !anchor.parentElement) return;
       const button = document.createElement('button');
-      button.className = 'lmarena-sort-button';
-      const unitLabel = getTokenUnitLabel(currentTokenUnit);
-      button.innerHTML = `Pricing <span class="lmarena-sort-icon-container">${SORT_ICONS.default}</span>`;
-      button.addEventListener('click', () => this.sortManager.toggleSort('pricing'));
+      button.type = 'button';
+      button.className = `${anchor.className} aplus-columns-button`;
+      button.setAttribute('aria-haspopup', 'dialog');
+      button.setAttribute('aria-expanded', 'false');
+      button.innerHTML = `<img src="${ICON_URL}" alt="" class="aplus-columns-button__icon"><span>Columns</span>`;
+      button.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.panel ? this.close() : this.open();
+      });
+      anchor.insertAdjacentElement('afterend', button);
+      this.button = button;
+    },
 
-      // Store reference to the button for dynamic updates
-      this.pricingHeaderButton = button;
+    removeButton() {
+      this.close();
+      if (this.button) this.button.remove();
+      this.button = null;
+    },
 
-      // Add tooltip hover
-      th.addEventListener('mouseenter', () => this.tooltipManager.showHeaderInfo(th, 'pricing'));
-      th.addEventListener('mouseleave', () => this.tooltipManager.hide());
+    arenaLabels() {
+      // Use Arena's live header text (e.g. "Cost per image (P95)"), and only list
+      // columns this leaderboard actually has (image boards have no blended price).
+      const board = findBoards()[0];
+      if (!board) return ARENA_COLUMNS;
+      return ARENA_COLUMNS.flatMap(column => {
+        const cell = board.header.children[column.position - 1];
+        if (!cell || cell.classList.contains('aplus-col')) return [];
+        return [{ ...column, label: cell.textContent.trim() || column.label }];
+      });
+    },
 
-      th.appendChild(button);
-      th.setAttribute(CONFIG.COLUMN_MARKER, 'true');
-      headerRow.appendChild(th);
-
-      // Register with sort manager
-      this.sortManager.registerHeader('pricing', button);
-    }
-
-    _injectBfbHeader(headerRow, showLoading) {
-      if (headerRow.querySelector('.lmarena-bfb-header')) return;
-
-      const th = document.createElement('th');
-      th.className = 'lmarena-bfb-header';
-
-      // Create sortable button
-      const button = document.createElement('button');
-      button.className = 'lmarena-sort-button';
-      button.innerHTML = `Bang for Buck <span class="lmarena-sort-icon-container">${SORT_ICONS.default}</span>`;
-      button.addEventListener('click', () => this.sortManager.toggleSort('bfb'));
-
-      // Add tooltip hover
-      th.addEventListener('mouseenter', () => this.tooltipManager.showHeaderInfo(th, 'bfb'));
-      th.addEventListener('mouseleave', () => this.tooltipManager.hide());
-
-      th.appendChild(button);
-      th.setAttribute(CONFIG.COLUMN_MARKER, 'true');
-      headerRow.appendChild(th);
-
-      // Register with sort manager
-      this.sortManager.registerHeader('bfb', button);
-    }
-
-    _injectCell(row, modelColumnIndex, showLoading) {
-      if (row.querySelector('.lmarena-price-cell')) return;
-
-      const cells = row.querySelectorAll('td');
-      if (cells.length === 0) return;
-
-      const modelCell = cells[modelColumnIndex] || cells[0];
-      const modelName = this._extractModelName(modelCell);
-
-      const td = document.createElement('td');
-      td.className = 'lmarena-price-cell';
-      td.setAttribute(CONFIG.COLUMN_MARKER, 'true');
-
-      // Attach hover listeners once at injection time — they read stored data dynamically
-      td.onmouseenter = (e) => {
-        const pricingData = e.currentTarget._pricingData;
-        if (pricingData) {
-          this.tooltipManager.show(e.currentTarget, pricingData);
+    open() {
+      this.close();
+      const panel = document.createElement('div');
+      panel.className = 'aplus-menu';
+      panel.setAttribute('role', 'dialog');
+      panel.setAttribute('aria-label', 'Columns');
+      panel.innerHTML = `
+        <div class="aplus-menu__section">
+          <div class="aplus-menu__title">Arena columns</div>
+          <div class="aplus-menu__list" data-group="arena"></div>
+        </div>
+        <div class="aplus-menu__section">
+          <div class="aplus-menu__title"><img src="${ICON_URL}" alt=""><span><em>Arena</em>.ai Plus columns</span></div>
+          <div class="aplus-menu__list" data-group="plus"></div>
+        </div>
+        <div class="aplus-menu__footer">
+          <button type="button" class="aplus-menu__link" data-action="show-all">Show all</button>
+          <button type="button" class="aplus-menu__link" data-action="hide-all">Hide all</button>
+        </div>`;
+      const addRows = (group, columns) => {
+        const list = panel.querySelector(`[data-group="${group}"]`);
+        for (const column of columns) {
+          const row = document.createElement('label');
+          row.className = 'aplus-menu__row';
+          row.innerHTML = `<span class="aplus-menu__label"></span><input type="checkbox" class="aplus-switch" role="switch">`;
+          row.querySelector('.aplus-menu__label').textContent = column.label;
+          const input = row.querySelector('input');
+          input.checked = columnVisibility[column.key] !== false;
+          input.dataset.column = column.key;
+          input.addEventListener('change', () => saveVisibility({ [column.key]: input.checked }));
+          list.appendChild(row);
         }
       };
-      td.onmouseleave = () => {
-        this.tooltipManager.hide();
-      };
+      addRows('arena', this.arenaLabels());
+      addRows('plus', PLUS_COLUMNS);
+      panel.querySelector('[data-action="show-all"]').addEventListener('click', () => this.setAll(true));
+      panel.querySelector('[data-action="hide-all"]').addEventListener('click', () => this.setAll(false));
+      panel.addEventListener('mousedown', e => e.stopPropagation());
 
-      this.injectedCells.push({ cell: td, modelName });
+      document.body.appendChild(panel);
+      this.panel = panel;
+      this.button.setAttribute('aria-expanded', 'true');
+      this.position();
+      this._onOutside = () => this.close();
+      this._onKey = (e) => { if (e.key === 'Escape') this.close(); };
+      this._onMove = () => this.position();
+      document.addEventListener('mousedown', this._onOutside);
+      document.addEventListener('keydown', this._onKey);
+      window.addEventListener('resize', this._onMove);
+      window.addEventListener('scroll', this._onMove, true);
+    },
 
-      // IMPORTANT: Append to row BEFORE updating content, so cell.closest('tr') works
-      row.appendChild(td);
+    setAll(visible) {
+      const update = Object.fromEntries([...ARENA_COLUMNS, ...PLUS_COLUMNS].map(c => [c.key, visible]));
+      saveVisibility(update);
+      this.sync();
+    },
 
-      if (showLoading) {
-        td.textContent = 'Loading';
-        td.classList.add('lmarena-price-cell--loading');
-      } else {
-        this._updateCellContent(td, modelName);
-      }
+    sync() {
+      if (!this.panel) return;
+      this.panel.querySelectorAll('input[data-column]').forEach(input => {
+        input.checked = columnVisibility[input.dataset.column] !== false;
+      });
+    },
+
+    position() {
+      if (!this.panel || !this.button?.isConnected) return this.close();
+      const rect = this.button.getBoundingClientRect();
+      const width = this.panel.offsetWidth;
+      const left = Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8));
+      this.panel.style.left = `${left}px`;
+      this.panel.style.top = `${rect.bottom + 6}px`;
+    },
+
+    close() {
+      if (!this.panel) return;
+      this.panel.remove();
+      this.panel = null;
+      if (this.button) this.button.setAttribute('aria-expanded', 'false');
+      document.removeEventListener('mousedown', this._onOutside);
+      document.removeEventListener('keydown', this._onKey);
+      window.removeEventListener('resize', this._onMove);
+      window.removeEventListener('scroll', this._onMove, true);
+    }
+  };
+
+  function saveVisibility(update) {
+    columnVisibility = { ...columnVisibility, ...update };
+    findBoards().forEach(applyVisibility);
+    ColumnsMenu.sync();
+    chrome.storage.sync.set({ [COLUMN_VISIBILITY_KEY]: columnVisibility });
+  }
+
+  // ============================================
+  // Main loop
+  // ============================================
+  let lastUrl = null;
+  let running = false;
+  let rerun = false;
+
+  async function processPage() {
+    if (running) {
+      rerun = true;
+      return;
+    }
+    running = true;
+    try {
+      do {
+        rerun = false;
+        await processOnce();
+      } while (rerun);
+    } finally {
+      running = false;
+    }
+  }
+
+  async function processOnce() {
+    if (window.location.href !== lastUrl) {
+      lastUrl = window.location.href;
+      Sorter.reset();
     }
 
-    _injectBfbCell(row, modelColumnIndex, arenaScoreColumnIndex, showLoading) {
-      if (row.querySelector('.lmarena-bfb-cell')) return;
+    const boards = findBoards();
+    if (boards.length === 0) {
+      ColumnsMenu.removeButton();
+      return;
+    }
+    ColumnsMenu.ensureButton();
 
-      const cells = row.querySelectorAll('td');
-      if (cells.length === 0) return;
+    const data = await ArenaData.load();
+    if (!data) return;
 
-      const modelCell = cells[modelColumnIndex] || cells[0];
-      const modelName = this._extractModelName(modelCell);
-
-      // Extract Arena Score from the table
-      let arenaScore = null;
-      if (arenaScoreColumnIndex !== -1 && cells[arenaScoreColumnIndex]) {
-        const scoreText = cells[arenaScoreColumnIndex].textContent.trim();
-        // parseFloat naturally stops at the first non-numeric char,
-        // so "1289 ±9" correctly parses as 1289
-        arenaScore = parseFloat(scoreText);
+    for (const board of findBoards()) {
+      board.container.classList.add('aplus-board');
+      applyVisibility(board);
+      injectHeader(board);
+      const models = ArenaData.boardFor(data, board.ol);
+      if (!models) continue;
+      // Bang for Buck needs an Elo-style score (not e.g. Alignment's 0-100 index); hide it where it can't apply
+      models.hasBfb ??= [...models.byKey.values()].some(m => m.bfb != null);
+      if (board.container.hasAttribute('data-aplus-no-bfb') === models.hasBfb) {
+        board.container.toggleAttribute('data-aplus-no-bfb', !models.hasBfb);
       }
+      // Image / video boards: Arena already shows the cost per image / video, and modalities
+      // are the same for every model there, so neither of those columns adds anything
+      const tokenPriced = models.unit === 'token';
+      if (board.container.hasAttribute('data-aplus-media') === tokenPriced) {
+        board.container.toggleAttribute('data-aplus-media', !tokenPriced);
+      }
+      models.priceLabel ??= priceHeader(models);
+      const priceLabel = board.header.querySelector('.aplus-col--pricing .aplus-sort__label');
+      if (priceLabel && priceLabel.textContent !== models.priceLabel) priceLabel.textContent = models.priceLabel;
+      for (const li of board.ol.children) {
+        if (li.tagName === 'LI') injectRow(li, models);
+      }
+      Sorter.apply(board);
+    }
+  }
 
-      // In Labs view the columns are: Lab Rank(0), Lab(1), Model Score(2), Model Rank(3).
-      // Always use the model rank for BfB calculation.
-      let rank = 1;
-      const rankColIdx = isLabsView() ? 3 : 0;
-      if (cells[rankColIdx]) {
-        const rankText = cells[rankColIdx].textContent.trim();
-        const parsedRank = parseInt(rankText.replace(/[^0-9]/g, ''), 10);
-        if (!isNaN(parsedRank) && parsedRank > 0) {
-          rank = parsedRank;
+  let scheduled = null;
+  function schedule() {
+    if (scheduled) return;
+    scheduled = setTimeout(() => {
+      scheduled = null;
+      processPage();
+    }, 80);
+  }
+
+  // ============================================
+  // Generation-complete notifications
+  // ============================================
+  // Arena itself only shows an in-page toast (and desktop pushes in its desktop app),
+  // so we send a browser notification when voting buttons appear while the tab is hidden.
+  const Notifier = {
+    observer: null,
+    wasReady: false,
+
+    setEnabled(enabled) {
+      if (enabled && !this.observer) {
+        this.observer = new MutationObserver(() => this.check());
+        this.observer.observe(document.body, { childList: true, subtree: true });
+        this.check();
+      } else if (!enabled && this.observer) {
+        this.observer.disconnect();
+        this.observer = null;
+      }
+    },
+
+    check() {
+      let ready = false;
+      for (const button of document.querySelectorAll('button')) {
+        const text = button.textContent.toLowerCase();
+        const aria = (button.getAttribute('aria-label') || '').toLowerCase();
+        if (text.includes('is better') || text.includes('both are good') || text.includes('both are bad') ||
+          aria.includes('like this response') || aria.includes('dislike this response')) {
+          ready = true;
+          break;
         }
       }
+      if (ready && !this.wasReady) this.notify();
+      this.wasReady = ready;
+    },
 
-      const td = document.createElement('td');
-      td.className = 'lmarena-bfb-cell';
-      td.setAttribute(CONFIG.COLUMN_MARKER, 'true');
-
-      this.injectedBfbCells.push({ cell: td, modelName, arenaScore, rank });
-
-      // IMPORTANT: Append to row BEFORE updating content, so cell.closest('tr') works
-      row.appendChild(td);
-
-      if (showLoading) {
-        td.textContent = 'Loading';
-        td.classList.add('lmarena-bfb-cell--loading');
-      } else {
-        this._updateBfbCellContent(td, modelName, arenaScore, rank);
+    async notify() {
+      if (!('Notification' in window)) return;
+      if (Notification.permission === 'default') {
+        const permission = await Notification.requestPermission();
+        if (permission !== 'granted') return;
       }
-    }
+      if (Notification.permission !== 'granted') return;
 
-    _injectModelAgeHeader(headerRow, showLoading) {
-      if (headerRow.querySelector('.lmarena-age-header')) return;
-
-      const th = document.createElement('th');
-      th.className = 'lmarena-age-header';
-
-      // Create sortable button
-      const button = document.createElement('button');
-      button.className = 'lmarena-sort-button';
-      button.innerHTML = `Model Age <span class="lmarena-sort-icon-container">${SORT_ICONS.default}</span>`;
-      button.addEventListener('click', () => this.sortManager.toggleSort('age'));
-
-      // Add tooltip hover
-      th.addEventListener('mouseenter', () => this.tooltipManager.showHeaderInfo(th, 'age'));
-      th.addEventListener('mouseleave', () => this.tooltipManager.hide());
-
-      th.appendChild(button);
-      th.setAttribute(CONFIG.COLUMN_MARKER, 'true');
-      headerRow.appendChild(th);
-
-      // Register with sort manager
-      this.sortManager.registerHeader('age', button);
-    }
-
-    _injectModelAgeCell(row, modelColumnIndex, showLoading) {
-      if (row.querySelector('.lmarena-age-cell')) return;
-
-      const cells = row.querySelectorAll('td');
-      if (cells.length === 0) return;
-
-      const modelCell = cells[modelColumnIndex] || cells[0];
-      const modelName = this._extractModelName(modelCell);
-
-      const td = document.createElement('td');
-      td.className = 'lmarena-age-cell';
-      td.setAttribute(CONFIG.COLUMN_MARKER, 'true');
-
-      this.injectedAgeCells.push({ cell: td, modelName });
-
-      // IMPORTANT: Append to row BEFORE updating content, so cell.closest('tr') works
-      row.appendChild(td);
-
-      if (showLoading) {
-        td.textContent = 'Loading';
-        td.classList.add('lmarena-age-cell--loading');
-      } else {
-        this._updateModelAgeCellContent(td, modelName);
-      }
-    }
-
-    _updateModelAgeCellContent(cell, modelName) {
-      const contextData = this.contextService.getContext(modelName);
-      const row = cell.closest('tr');
-
-      if (contextData && contextData.created) {
-        const nowSeconds = Math.floor(Date.now() / 1000);
-        const ageDays = Math.floor((nowSeconds - contextData.created) / 86400);
-        const label = ageDays === 1 ? '1 day' : `${ageDays} days`;
-
-        cell.innerHTML = `<span class="lmarena-age-value">${label}</span>`;
-        cell.classList.remove('lmarena-age-cell--na');
-
-        // Store numeric value for sorting
-        if (row) row._lmarenaPlusAge = ageDays;
-      } else {
-        cell.textContent = 'N/A';
-        cell.classList.add('lmarena-age-cell--na');
-        if (row) row._lmarenaPlusAge = null;
-      }
-    }
-
-    _injectContextWindowHeader(headerRow, showLoading) {
-      if (headerRow.querySelector('.lmarena-ctx-header')) return;
-
-      const th = document.createElement('th');
-      th.className = 'lmarena-ctx-header';
-
-      // Create sortable button
-      const button = document.createElement('button');
-      button.className = 'lmarena-sort-button';
-      button.innerHTML = `Context Size <span class="lmarena-sort-icon-container">${SORT_ICONS.default}</span>`;
-      button.addEventListener('click', () => this.sortManager.toggleSort('ctx'));
-
-      // Add tooltip hover
-      th.addEventListener('mouseenter', () => this.tooltipManager.showHeaderInfo(th, 'ctx'));
-      th.addEventListener('mouseleave', () => this.tooltipManager.hide());
-
-      th.appendChild(button);
-      th.setAttribute(CONFIG.COLUMN_MARKER, 'true');
-      headerRow.appendChild(th);
-
-      // Register with sort manager
-      this.sortManager.registerHeader('ctx', button);
-    }
-
-    _injectContextWindowCell(row, modelColumnIndex, showLoading) {
-      if (row.querySelector('.lmarena-ctx-cell')) return;
-
-      const cells = row.querySelectorAll('td');
-      if (cells.length === 0) return;
-
-      const modelCell = cells[modelColumnIndex] || cells[0];
-      const modelName = this._extractModelName(modelCell);
-
-      const td = document.createElement('td');
-      td.className = 'lmarena-ctx-cell';
-      td.setAttribute(CONFIG.COLUMN_MARKER, 'true');
-
-      this.injectedContextWindowCells.push({ cell: td, modelName });
-
-      // IMPORTANT: Append to row BEFORE updating content, so cell.closest('tr') works
-      row.appendChild(td);
-
-      if (showLoading) {
-        td.textContent = 'Loading';
-        td.classList.add('lmarena-ctx-cell--loading');
-      } else {
-        this._updateContextWindowCellContent(td, modelName);
-      }
-    }
-
-    _updateContextWindowCellContent(cell, modelName) {
-      // Context window always uses OpenRouter data via contextService
-      const contextData = this.contextService.getContext(modelName);
-      const row = cell.closest('tr');
-
-      if (contextData && contextData.context_length) {
-        const formatted = this._formatContextWindow(contextData.context_length);
-        cell.innerHTML = `<span class="lmarena-ctx-value">${formatted}</span>`;
-        cell.classList.remove('lmarena-ctx-cell--na');
-        // Store sortable value on row
-        if (row) row._lmarenaPlusCtx = contextData.context_length;
-      } else {
-        cell.textContent = 'N/A';
-        cell.classList.add('lmarena-ctx-cell--na');
-        if (row) row._lmarenaPlusCtx = null;
-      }
-    }
-
-    _formatContextWindow(tokens) {
-      if (!tokens || tokens <= 0) return 'N/A';
-      if (tokens >= 1000000) {
-        const value = parseFloat((tokens / 1000000).toFixed(1));
-        return `${value}M`;
-      } else if (tokens >= 1000) {
-        const value = parseFloat((tokens / 1000).toFixed(1));
-        return `${value}K`;
-      }
-      return tokens.toString();
-    }
-
-    _injectModalitiesHeader(headerRow, showLoading) {
-      if (headerRow.querySelector('.lmarena-mod-header')) return;
-
-      const th = document.createElement('th');
-      th.className = 'lmarena-mod-header';
-
-      // Modalities is not sortable (no numeric value), just show header text
-      th.textContent = 'Modalities';
-
-      // Add tooltip hover
-      th.addEventListener('mouseenter', () => this.tooltipManager.showHeaderInfo(th, 'mod'));
-      th.addEventListener('mouseleave', () => this.tooltipManager.hide());
-
-      th.setAttribute(CONFIG.COLUMN_MARKER, 'true');
-      headerRow.appendChild(th);
-    }
-
-    _injectModalitiesCell(row, modelColumnIndex, showLoading) {
-      if (row.querySelector('.lmarena-mod-cell')) return;
-
-      const cells = row.querySelectorAll('td');
-      if (cells.length === 0) return;
-
-      const modelCell = cells[modelColumnIndex] || cells[0];
-      const modelName = this._extractModelName(modelCell);
-
-      const td = document.createElement('td');
-      td.className = 'lmarena-mod-cell';
-      td.setAttribute(CONFIG.COLUMN_MARKER, 'true');
-
-      // Attach hover listeners once at injection time — they read stored data dynamically
-      td.onmouseenter = (e) => {
-        const modData = e.currentTarget._modalityData;
-        if (modData) {
-          this.tooltipManager.showModalities(e.currentTarget, modData);
-        }
-      };
-      td.onmouseleave = () => {
-        this.tooltipManager.hide();
-      };
-
-      this.injectedModalitiesCells.push({ cell: td, modelName });
-
-      // IMPORTANT: Append to row BEFORE updating content, so cell.closest('tr') works
-      row.appendChild(td);
-
-      if (showLoading) {
-        td.textContent = 'Loading';
-        td.classList.add('lmarena-mod-cell--loading');
-      } else {
-        this._updateModalitiesCellContent(td, modelName);
-      }
-    }
-
-
-    _updateModalitiesCellContent(cell, modelName) {
-      // Modalities always uses OpenRouter data via contextService
-      const contextData = this.contextService.getContext(modelName);
-
-      if (contextData && contextData.hasExplicitModalities) {
-        const inputMods = contextData.input_modalities || ['text'];
-        const outputMods = contextData.output_modalities || ['text'];
-        cell.innerHTML = this._renderModalitiesIcons(inputMods, outputMods);
-        cell.classList.remove('lmarena-mod-cell--na');
-
-        // Store modality data for tooltip
-        cell._modalityData = {
-          input_modalities: inputMods,
-          output_modalities: outputMods,
-          sourceModelName: contextData.sourceModelName
+      if (document.visibilityState !== 'visible') {
+        const notification = new Notification('Arena.ai Ready! 🏆', {
+          body: 'Generation complete - ready to vote!',
+          icon: chrome.runtime.getURL('icons/icon128.png'),
+          tag: 'lmarena-ready',
+          renotify: true
+        });
+        notification.onclick = () => {
+          window.focus();
+          notification.close();
         };
-      } else {
-        cell.textContent = 'N/A';
-        cell.classList.add('lmarena-mod-cell--na');
-        cell._modalityData = null;
       }
-    }
+      this.flashTitle();
+    },
 
-    _renderModalitiesIcons(inputMods, outputMods) {
-      const modalities = [
-        { key: 'text', svg: 'text.svg', label: 'Text' },
-        { key: 'image', svg: 'image.svg', label: 'Image' },
-        { key: 'audio', svg: 'audio.svg', label: 'Audio' },
-        { key: 'video', svg: 'video.svg', label: 'Video' }
-      ];
-
-      let html = '<div class="lmarena-mod-container">';
-
-      // Input row
-      html += '<div class="lmarena-mod-row" title="Input modalities">';
-      for (const mod of modalities) {
-        const hasInput = inputMods.includes(mod.key);
-        const iconUrl = chrome.runtime.getURL(`icons/${mod.svg}`);
-        html += `<img src="${iconUrl}" class="lmarena-mod-icon ${hasInput ? 'lmarena-mod-enabled' : 'lmarena-mod-disabled'}" alt="${mod.label} input" title="${mod.label} input: ${hasInput ? 'Yes' : 'No'}">`;
-      }
-      html += '</div>';
-
-      // Output row
-      html += '<div class="lmarena-mod-row" title="Output modalities">';
-      for (const mod of modalities) {
-        const hasOutput = outputMods.includes(mod.key);
-        const iconUrl = chrome.runtime.getURL(`icons/${mod.svg}`);
-        html += `<img src="${iconUrl}" class="lmarena-mod-icon ${hasOutput ? 'lmarena-mod-enabled' : 'lmarena-mod-disabled'}" alt="${mod.label} output" title="${mod.label} output: ${hasOutput ? 'Yes' : 'No'}">`;
-      }
-      html += '</div>';
-
-      html += '</div>';
-      return html;
-    }
-
-    _updateCellContent(cell, modelName) {
-      const pricing = this.pricingService.getPricing(modelName);
-      const unitLabel = getTokenUnitLabel(currentTokenUnit);
-      const row = cell.closest('tr');
-
-      if (pricing) {
-        const inputCost = convertCostToUnit(pricing.input_cost_per_1m || 0, currentTokenUnit);
-        const outputCost = convertCostToUnit(pricing.output_cost_per_1m || 0, currentTokenUnit);
-        const totalCost = inputCost + outputCost;
-
-        // Store sortable value on row (use raw per-1M cost for consistent sorting)
-        const rawTotal = (pricing.input_cost_per_1m || 0) + (pricing.output_cost_per_1m || 0);
-        if (row) row._lmarenaPlusPricing = rawTotal;
-
-        cell.innerHTML = `
-          <div class="lmarena-price-total">$${formatCost(totalCost)}</div>
-          <div class="lmarena-price-breakdown">$${formatCost(inputCost)} / $${formatCost(outputCost)}</div>
-        `;
-        cell.classList.remove('lmarena-price-cell--na');
-
-        // Store pricing reference on the element for reliable access
-        cell._pricingData = pricing;
-      } else {
-        cell.textContent = 'N/A';
-        cell.classList.add('lmarena-price-cell--na');
-        cell._pricingData = null;
-        if (row) row._lmarenaPlusPricing = null;
-      }
-    }
-
-    _updateBfbCellContent(cell, modelName, arenaScore, rank = 1) {
-      const pricing = this.pricingService.getPricing(modelName);
-      const row = cell.closest('tr');
-
-      if (pricing && arenaScore && arenaScore > 1000) {
-        const inputCost = pricing.input_cost_per_1m || 0;
-        const outputCost = pricing.output_cost_per_1m || 0;
-        const valueScore = calculateBangForBuck(arenaScore, inputCost, outputCost, rank);
-
-        if (valueScore !== null) {
-          // Format: show score as integer for cleaner display
-          const formattedValue = Math.round(valueScore);
-          cell.innerHTML = `<span class="lmarena-bfb-value">${formattedValue}</span>`;
-          cell.classList.remove('lmarena-bfb-cell--na');
-          // Store sortable value on row
-          if (row) row._lmarenaPlusBfb = valueScore;
-        } else {
-          cell.textContent = 'N/A';
-          cell.classList.add('lmarena-bfb-cell--na');
-          if (row) row._lmarenaPlusBfb = null;
+    flashTitle() {
+      const original = document.title;
+      let on = true;
+      let count = 0;
+      const timer = setInterval(() => {
+        if (count >= 6 || document.visibilityState === 'visible') {
+          document.title = original;
+          clearInterval(timer);
+          return;
         }
-
-        // Store data for tooltip
-        cell._bfbData = { arenaScore, pricing, valueScore, rank };
-      } else if (!arenaScore || arenaScore <= 1000) {
-        cell.textContent = '—';
-        cell.classList.add('lmarena-bfb-cell--na');
-        cell._bfbData = null;
-        if (row) row._lmarenaPlusBfb = null;
-      } else {
-        cell.textContent = 'N/A';
-        cell.classList.add('lmarena-bfb-cell--na');
-        cell._bfbData = null;
-        if (row) row._lmarenaPlusBfb = null;
-      }
+        document.title = on ? '🏆 Ready to Vote!' : original;
+        on = !on;
+        count++;
+      }, 1000);
     }
-
-    _extractModelName(cell) {
-      // In Labs view, the cell shows: Lab Name (main span) + model-name · License (subtitle span)
-      // The subtitle uses class "text-text-secondary" in Arena.ai's DOM
-      if (isLabsView()) {
-        const subtitle = cell.querySelector('.text-text-secondary');
-        if (subtitle) {
-          // Strip license suffix like " · Proprietary" or " · Open Source"
-          return subtitle.textContent.trim().split(/\s*·\s*/)[0].trim();
-        }
-      }
-
-      const link = cell.querySelector('a');
-      if (link) return link.textContent.trim();
-
-      const span = cell.querySelector('span');
-      if (span) return span.textContent.trim();
-
-      return cell.textContent.trim();
-    }
-  }
+  };
 
   // ============================================
-  // Table Observer
+  // Init
   // ============================================
-  class TableObserver {
-    constructor(columnInjector) {
-      this.columnInjector = columnInjector;
-      this.observer = null;
-      this._debounceTimer = null;
-    }
-
-    start() {
-      this._processAllTables();
-
-      this.observer = new MutationObserver((mutations) => {
-        let shouldProcess = false;
-
-        for (const mutation of mutations) {
-          if (mutation.type === 'childList' && mutation.addedNodes.length > 0) {
-            for (const node of mutation.addedNodes) {
-              if (node.nodeType === Node.ELEMENT_NODE) {
-                if (node.tagName === 'TR' || node.tagName === 'TABLE' ||
-                  node.tagName === 'TBODY' || node.querySelector?.('tr')) {
-                  shouldProcess = true;
-                  break;
-                }
-              }
-            }
-          }
-
-          if (mutation.type === 'attributes') {
-            const target = mutation.target;
-            if (target.tagName === 'TR' || target.tagName === 'TABLE' ||
-              target.tagName === 'TBODY') {
-              shouldProcess = true;
-            }
-          }
-
-          if (shouldProcess) break;
-        }
-
-        if (shouldProcess) {
-          clearTimeout(this._debounceTimer);
-          this._debounceTimer = setTimeout(() => {
-            this._processAllTables();
-          }, 50);
-        }
-      });
-
-      this.observer.observe(document.body, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ['style', 'class', 'hidden']
-      });
-    }
-
-    _processAllTables(showLoading = false) {
-      const tables = document.querySelectorAll('table');
-      let totalNewRows = 0;
-
-      tables.forEach(table => {
-        if (this._isLeaderboardTable(table)) {
-          totalNewRows += this.columnInjector.injectIntoTable(table, showLoading);
-        }
-      });
-
-      // Apply column visibility to new rows
-      // Only add medals if new rows were actually processed (not just sorting)
-      if (!showLoading) {
-        applyColumnVisibility();
-        if (totalNewRows > 0) {
-          this.columnInjector._addBfbMedals();
-        }
-      }
-    }
-
-    reprocessAll(showLoading = false) {
-      this._processAllTables(showLoading);
-    }
-
-    _isLeaderboardTable(table) {
-      const headers = table.querySelectorAll('th');
-      for (const header of headers) {
-        const text = header.textContent.toLowerCase();
-        if (text.includes('model') || text.includes('rank') || text.includes('elo') || text.includes('score')) {
-          return true;
-        }
-      }
-
-      const rows = table.querySelectorAll('tbody tr, tr');
-      return rows.length >= 3;
-    }
-  }
-
-  // ============================================
-  // Edit Columns Panel Injection
-  // ============================================
-
-  const PLUS_COLUMNS = [
-    { key: 'bang-for-buck', label: 'Bang for Buck' },
-    { key: 'model-age', label: 'Model Age' },
-    { key: 'modalities', label: 'Modalities' }
-  ];
-
-  function createPlusToggleItem(column) {
-    const isChecked = currentColumnVisibility[column.key] !== false;
-    const state = isChecked ? 'checked' : 'unchecked';
-
-    const wrapper = document.createElement('div');
-    wrapper.dataset.lmarenaPlusColumn = column.key;
-
-    const inner = document.createElement('div');
-    inner.className = 'border-border-faint bg-surface-tertiary overflow-hidden rounded-lg border';
-
-    const row = document.createElement('div');
-    row.className = 'flex items-center gap-2 px-3 py-2';
-
-    // Plus badge instead of drag handle
-    const badge = document.createElement('span');
-    badge.textContent = 'Plus';
-    badge.style.cssText = 'font-size:9px;letter-spacing:0.1em;text-transform:uppercase;opacity:0.5;font-family:monospace;padding:1px 4px;border:1px solid currentColor;border-radius:2px;flex-shrink:0;';
-
-    const label = document.createElement('span');
-    label.className = 'flex-1 text-sm';
-    label.textContent = column.label;
-
-    // Recreate the Radix-style switch
-    const switchBtn = document.createElement('button');
-    switchBtn.type = 'button';
-    switchBtn.role = 'switch';
-    switchBtn.setAttribute('aria-checked', String(isChecked));
-    switchBtn.dataset.state = state;
-    switchBtn.value = isChecked ? 'on' : 'off';
-    switchBtn.className = 'focus-visible:ring-ring focus-visible:ring-offset-background data-[state=checked]:bg-primary data-[state=unchecked]:bg-input peer inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50';
-
-    const thumb = document.createElement('span');
-    thumb.dataset.state = state;
-    thumb.className = 'bg-background group pointer-events-none flex h-4 w-4 items-center justify-center rounded-full shadow-lg ring-0 transition-transform data-[state=checked]:translate-x-4 data-[state=unchecked]:translate-x-0';
-
-    // Checkmark SVG inside thumb
-    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    svg.setAttribute('width', '1.5em');
-    svg.setAttribute('height', '1.5em');
-    svg.setAttribute('stroke-width', '1.5');
-    svg.setAttribute('viewBox', '0 0 24 24');
-    svg.setAttribute('fill', 'none');
-    svg.classList.add('text-primary', 'h-3', 'w-3', 'opacity-0', 'transition-opacity', 'group-data-[state=checked]:opacity-100');
-    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-    path.setAttribute('d', 'M5 13L9 17L19 7');
-    path.setAttribute('stroke', 'currentColor');
-    path.setAttribute('stroke-linecap', 'round');
-    path.setAttribute('stroke-linejoin', 'round');
-    svg.appendChild(path);
-    thumb.appendChild(svg);
-    switchBtn.appendChild(thumb);
-
-    // Toggle handler
-    switchBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      const newChecked = switchBtn.dataset.state !== 'checked';
-      const newState = newChecked ? 'checked' : 'unchecked';
-      switchBtn.dataset.state = newState;
-      switchBtn.setAttribute('aria-checked', String(newChecked));
-      switchBtn.value = newChecked ? 'on' : 'off';
-      thumb.dataset.state = newState;
-
-      currentColumnVisibility[column.key] = newChecked;
-      applyColumnVisibility();
-      chrome.storage.sync.set({ [CONFIG.COLUMN_VISIBILITY_KEY]: { ...currentColumnVisibility } });
-    });
-
-    row.appendChild(badge);
-    row.appendChild(label);
-    row.appendChild(switchBtn);
-    inner.appendChild(row);
-    wrapper.appendChild(inner);
-
-    return wrapper;
-  }
-
-  function injectPlusColumnsIntoPanel(container) {
-    container.dataset.lmarenaPlusInjected = 'true';
-
-    for (const column of PLUS_COLUMNS) {
-      const item = createPlusToggleItem(column);
-      container.appendChild(item);
-    }
-  }
-
-  function startEditColumnsPanelObserver() {
-    const observer = new MutationObserver(() => {
-      // Look for Arena's Edit Columns panel container
-      const panels = document.querySelectorAll('.flex.flex-col.gap-1\\.5.p-3');
-      for (const panel of panels) {
-        if (!panel.dataset.lmarenaPlusInjected && panel.closest('[data-state="open"]')) {
-          injectPlusColumnsIntoPanel(panel);
-        }
-      }
-    });
-    observer.observe(document.body, { childList: true, subtree: true });
-  }
-
-  // ============================================
-  // Main Initialization
-  // ============================================
-  let pricingService, contextService, tooltipManager, loadingManager, sortManager, columnInjector, tableObserver, notificationManager;
-
   async function init() {
-    await loadPreferences();
-
-    pricingService = new PricingService();
-    contextService = new ContextService();
-    tooltipManager = new TooltipManager();
-    loadingManager = new LoadingManager();
-    sortManager = new SortManager();
-    columnInjector = new ColumnInjector(pricingService, contextService, tooltipManager, loadingManager, sortManager);
-    tableObserver = new TableObserver(columnInjector);
-
-    // Show loading state immediately
-    tableObserver.reprocessAll(true);
-
-    // Fetch pricing and context data in parallel
-    await Promise.all([
-      pricingService.initialize(),
-      contextService.initialize()
-    ]);
-
-    columnInjector.updateAllCells();
-    applyColumnVisibility();
-    tableObserver.start();
-
-    // Watch for URL changes (Models/Labs toggle is SPA navigation)
-    let lastUrl = window.location.href;
-    new MutationObserver(() => {
-      if (window.location.href !== lastUrl) {
-        lastUrl = window.location.href;
-        columnInjector.clearAllInjections();
-        sortManager.reset();
-        tableObserver.reprocessAll(false);
-      }
-    }).observe(document.body, { childList: true, subtree: true });
-
-    // Initialize notification manager
-    notificationManager = new NotificationManager();
-    if (battleNotificationEnabled) {
-      notificationManager.start();
+    try {
+      const stored = await chrome.storage.sync.get([COLUMN_VISIBILITY_KEY, LEGACY_COLUMN_VISIBILITY_KEY, BATTLE_NOTIFICATION_KEY]);
+      columnVisibility = resolveColumnVisibility(stored[COLUMN_VISIBILITY_KEY], stored[LEGACY_COLUMN_VISIBILITY_KEY]);
+      notificationsEnabled = stored[BATTLE_NOTIFICATION_KEY] ?? true;
+    } catch (error) {
+      console.warn('[Arena.ai Plus] Failed to load preferences:', error);
     }
 
-    // Listen for preference changes from popup
-    chrome.runtime.onMessage.addListener(async (message, sender, sendResponse) => {
-      if (message.type === 'BATTLE_NOTIFICATION_CHANGED') {
-        battleNotificationEnabled = message.value;
-        if (notificationManager) {
-          notificationManager.setEnabled(battleNotificationEnabled);
-        }
+    ArenaData.initialKey = ArenaData.currentKey();
+
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== 'sync') return;
+      if (changes[COLUMN_VISIBILITY_KEY]) {
+        columnVisibility = resolveColumnVisibility(changes[COLUMN_VISIBILITY_KEY].newValue);
+        findBoards().forEach(applyVisibility);
+        ColumnsMenu.sync();
+      }
+      if (changes[BATTLE_NOTIFICATION_KEY]) {
+        notificationsEnabled = changes[BATTLE_NOTIFICATION_KEY].newValue ?? true;
+        Notifier.setEnabled(notificationsEnabled);
       }
     });
 
-    // Start watching for Arena's Edit Columns panel
-    startEditColumnsPanelObserver();
+    new MutationObserver(schedule).observe(document.body, { childList: true, subtree: true });
+    processPage();
+    OpenRouterData.load().then(() => processPage());
+    ArenaChangelog.load().then(() => processPage());
+    Notifier.setEnabled(notificationsEnabled);
   }
 
   if (document.readyState === 'loading') {

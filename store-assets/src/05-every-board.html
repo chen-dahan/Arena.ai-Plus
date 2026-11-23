@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>05 Every leaderboard</title>
+<link rel="stylesheet" href="common.css">
+<style>
+  .copy { position: absolute; left: 64px; top: 60px; width: 1150px; }
+  h1 { font-size: 60px; margin-top: 14px; }
+  .lede { margin-top: 14px; max-width: 1000px; font-size: 19px; }
+  .chips { margin-top: 22px; display: flex; flex-wrap: wrap; gap: 8px; max-width: 1150px; }
+  .chip.group { color: var(--gold); border-color: rgba(242, 196, 107, 0.45); background: rgba(242, 196, 107, 0.08); font-family: var(--mono); font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; }
+
+  .shot { left: 64px; top: 348px; width: 1152px; height: 394px; }
+  .shot img { width: 1152px; height: auto; }
+  .hl { left: 660px; top: 6px; right: 6px; bottom: 6px; }
+  .t1 { left: 720px; top: 328px; }
+  .note { position: absolute; left: 64px; top: 756px; font-family: var(--mono); font-size: 12px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--dim); }
+</style>
+</head>
+<body>
+  <div class="copy">
+    <div class="eyebrow">Every leaderboard</div>
+    <h1>Built for <em>all 20</em> Arena leaderboards.</h1>
+    <p class="lede">Chat, code, agents, image and video. Rebuilt for Arena's new design, with Bang for Buck that adapts to each board's own costs.</p>
+    <div class="chips">
+      <span class="chip group">Agent</span><span class="chip">Overall</span><span class="chip">Coding</span><span class="chip">Work</span><span class="chip">Chat</span><span class="chip">Task Outcome</span><span class="chip">Steering</span><span class="chip">Tool Use</span><span class="chip">Alignment</span>
+      <span class="chip group">Chat</span><span class="chip">Text</span><span class="chip">Search</span><span class="chip">Vision</span><span class="chip">Document</span>
+      <span class="chip group">Code</span><span class="chip">WebDev</span><span class="chip">Image-to-WebDev</span>
+      <span class="chip group">Image</span><span class="chip">Text-to-Image</span><span class="chip">Image Edit</span>
+      <span class="chip group">Video</span><span class="chip">Text-to-Video</span><span class="chip">Image-to-Video</span><span class="chip">Video Edit</span>
+    </div>
+  </div>
+
+  <div class="card shot">
+    <img src="../captures/coding-index.png" alt="">
+    <div class="highlight hl"></div>
+  </div>
+  <span class="tag t1"><img src="../../icons/arenaaiplus-icon.svg" alt="">CODING INDEX · AGENT LEADERBOARD</span>
+</body>
+</html>

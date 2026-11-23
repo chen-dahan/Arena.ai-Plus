@@ -11,276 +11,319 @@
 @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@300;400;500&family=DM+Mono:wght@300;400&display=swap');
 
 /* ============================================ */
-/* Color Palette - Single Source of Truth      */
+/* Tokens — follow Arena's own theme variables  */
+/* (HSL triplets), with fallbacks               */
 /* ============================================ */
 
 :root {
-  /* Accent colors */
+  --aplus-surface: hsl(var(--surface-secondary, 45 4.8% 16.5%));
+  --aplus-surface-hover: hsl(var(--surface-tertiary, 30 3.8% 10.2%));
+  --aplus-border: hsl(var(--border-faint, 30 7% 24%));
+  --aplus-text: hsl(var(--text-primary, 33 31% 94%));
+  --aplus-text-muted: hsl(var(--text-tertiary, 33 9% 76%));
+  --aplus-accent: #C8BFB0;
+
+  /* Tooltip palette */
   --lmp-accent: #C8BFB0;
-  --lmp-accent-dim: #7A7268;
-  --lmp-accent-warm: #B0A898;
-
-  /* Background colors */
-  --lmp-bg-dark: #18160F;
   --lmp-bg-dark-alt: #1E1B12;
-  --lmp-bg-surface: #252118;
-  --lmp-bg-hover: #2C2819;
-
-  /* Border colors */
   --lmp-border: #4A4430;
   --lmp-border-dim: #383220;
-
-  /* Text colors */
   --lmp-text-primary: #EDE6D6;
   --lmp-text-secondary: #CEC5B0;
   --lmp-text-muted: #8A8070;
   --lmp-text-dim: #7A7268;
-
-  /* Effects */
-  --lmp-hover-glow: rgba(200, 191, 176, 0.06);
   --lmp-shadow: rgba(0, 0, 0, 0.6);
-
-  /* Fonts */
   --lmp-sans: 'DM Sans', system-ui, sans-serif;
   --lmp-mono: 'DM Mono', 'Inconsolata', monospace;
 }
 
 /* ============================================ */
-/* Shared Column Styles (Base Classes)         */
+/* Column visibility (Arena + Plus columns)     */
+/* Board = <div> <div header/> <ol><li/></ol> </div> */
 /* ============================================ */
 
-.lmarena-price-cell,
-.lmarena-bfb-cell,
-.lmarena-age-cell,
-.lmarena-ctx-cell,
-.lmarena-mod-cell,
-.lmarena-price-header,
-.lmarena-bfb-header,
-.lmarena-age-header,
-.lmarena-ctx-header,
-.lmarena-mod-header {
-  font-family: baselGrotesk, "baselGrotesk Fallback", ui-sans-serif, system-ui, sans-serif;
-  font-size: 14px;
-  line-height: 20px;
-  color: inherit;
-  padding-top: 14px !important;
-  padding-bottom: 14px !important;
-  padding-left: 8px !important;
-  padding-right: 8px !important;
+.aplus-board[data-aplus-hidden~="arena-score"] > div > span:nth-child(2):not(.aplus-col),
+.aplus-board[data-aplus-hidden~="arena-score"] > ol > li > span:nth-child(2):not(.aplus-col),
+.aplus-board[data-aplus-hidden~="arena-cost"] > div > span:nth-child(3):not(.aplus-col),
+.aplus-board[data-aplus-hidden~="arena-cost"] > ol > li > span:nth-child(3):not(.aplus-col),
+.aplus-board[data-aplus-hidden~="arena-blended"] > div > span:nth-child(4):not(.aplus-col),
+.aplus-board[data-aplus-hidden~="arena-blended"] > ol > li > span:nth-child(4):not(.aplus-col),
+.aplus-board[data-aplus-no-bfb] .aplus-col--bang-for-buck,
+.aplus-board[data-aplus-media] .aplus-col--pricing,
+.aplus-board[data-aplus-media] .aplus-col--modalities,
+.aplus-board[data-aplus-media] .aplus-col--context,
+.aplus-board[data-aplus-hidden~="context"] .aplus-col--context,
+.aplus-board[data-aplus-hidden~="pricing"] .aplus-col--pricing,
+.aplus-board[data-aplus-hidden~="bang-for-buck"] .aplus-col--bang-for-buck,
+.aplus-board[data-aplus-hidden~="model-age"] .aplus-col--model-age,
+.aplus-board[data-aplus-hidden~="modalities"] .aplus-col--modalities {
+  display: none !important;
+}
+
+/* Sorting reorders rows with CSS `order`, leaving React's DOM untouched */
+ol.aplus-sorted {
+  display: flex !important;
+  flex-direction: column;
+}
+
+/* ============================================ */
+/* Plus columns                                 */
+/* ============================================ */
+
+.aplus-col {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  text-align: right;
   white-space: nowrap;
-  position: relative;
-  display: table-cell;
-  vertical-align: middle;
 }
 
-/* Shared hover effect */
-.lmarena-price-cell:hover,
-.lmarena-bfb-cell:hover,
-.lmarena-age-cell:hover,
-.lmarena-ctx-cell:hover,
-.lmarena-mod-cell:hover {
-  background-color: var(--lmp-hover-glow);
-}
+.aplus-col--pricing { width: 92px; }
+.aplus-col--context { width: 64px; }
+.aplus-col--bang-for-buck { width: 76px; }
+.aplus-col--model-age { width: 64px; }
+.aplus-col--modalities { width: 64px; justify-content: center; }
 
-/* Shared N/A state */
-.lmarena-price-cell--na,
-.lmarena-bfb-cell--na,
-.lmarena-age-cell--na,
-.lmarena-ctx-cell--na,
-.lmarena-mod-cell--na {
-  color: var(--lmp-text-muted);
-  font-style: italic;
-}
-
-/* Shared loading state */
-.lmarena-price-cell--loading,
-.lmarena-bfb-cell--loading,
-.lmarena-age-cell--loading,
-.lmarena-ctx-cell--loading,
-.lmarena-mod-cell--loading {
-  color: var(--lmp-text-dim);
-}
-
-/* Shared loading spinner */
-.lmarena-price-cell--loading::after,
-.lmarena-bfb-cell--loading::after,
-.lmarena-age-cell--loading::after,
-.lmarena-ctx-cell--loading::after,
-.lmarena-mod-cell--loading::after {
-  content: '';
-  display: inline-block;
-  width: 14px;
-  height: 14px;
-  margin-left: 6px;
-  border: 2px solid var(--lmp-border);
-  border-top-color: var(--lmp-accent);
-  border-radius: 50%;
-  animation: lmarena-spin 0.8s linear infinite;
-  vertical-align: middle;
-}
-
-@keyframes lmarena-spin {
-  to {
-    transform: rotate(360deg);
+/* Like Arena's own extra columns, hide on narrow leaderboards */
+@container (max-width: 599px) {
+  .aplus-col {
+    display: none !important;
   }
 }
 
-/* ============================================ */
-/* Sort Button Styles */
-/* ============================================ */
-
-.lmarena-sort-button {
-  background: none;
-  border: none;
-  cursor: pointer;
-  color: inherit;
+.aplus-head {
+  align-self: flex-end;
+  white-space: normal;
 }
 
-.lmarena-sort-button:hover {
-  opacity: 0.8;
+.aplus-cell {
+  color: var(--aplus-text);
+  font-variant-numeric: tabular-nums;
 }
 
-.lmarena-sort-icon-container {
-  display: inline-flex;
-  align-items: center;
-  margin-left: 4px;
+.aplus-cell--na {
+  color: var(--aplus-text-muted);
+  opacity: 0.6;
 }
 
-.lmarena-sort-icon {
-  width: 12px;
-  height: 12px;
-  opacity: 0.5;
-  transition: opacity 0.15s ease;
-}
-
-.lmarena-sort-button:hover .lmarena-sort-icon {
-  opacity: 1;
-}
-
-.lmarena-sort-icon--active {
-  opacity: 1;
-}
-
-/* ============================================ */
-/* Pricing Column */
-/* ============================================ */
-
-.lmarena-price-cell {
-  text-align: right;
+.aplus-col--pricing.aplus-cell {
   cursor: help;
 }
 
-.lmarena-price-total,
-.lmarena-price-breakdown {
-  pointer-events: none;
+.aplus-price__sep {
+  color: var(--aplus-text-muted);
 }
 
-.lmarena-price-total {
-  font-size: 16px;
-  font-weight: 400;
+/* Sortable header button */
+.aplus-sort {
+  display: inline-flex;
+  align-items: flex-end;
+  justify-content: flex-end;
+  gap: 3px;
+  background: none;
+  border: 0;
+  padding: 0;
   color: inherit;
-  line-height: 1.2;
-}
-
-.lmarena-price-breakdown {
-  font-size: 11px;
-  color: var(--lmp-text-muted);
-  line-height: 1.2;
-  margin-top: 2px;
-}
-
-
-/* ============================================ */
-/* Bang for Buck Column */
-/* ============================================ */
-
-.lmarena-bfb-cell {
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
   text-align: right;
+  cursor: pointer;
 }
 
-.lmarena-bfb-value,
-.lmarena-ctx-value {
-  font-family: baselGroteskMono, "baselGroteskMono Fallback", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  color: inherit;
-  font-weight: 400;
+.aplus-sort:hover,
+.aplus-sort--active {
+  color: var(--aplus-text);
 }
 
-
-/* ============================================ */
-/* Model Age Column */
-/* ============================================ */
-
-.lmarena-age-cell {
-  text-align: right;
+.aplus-sort__icon {
+  display: inline-flex;
+  flex: none;
 }
 
-.lmarena-age-value {
-  font-family: baselGroteskMono, "baselGroteskMono Fallback", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  color: inherit;
-  font-weight: 400;
+.aplus-sort__icon svg {
+  width: 11px;
+  height: 11px;
+  opacity: 0.55;
 }
 
-
-/* ============================================ */
-/* Context Window Column */
-/* ============================================ */
-
-.lmarena-ctx-cell {
-  text-align: right;
+.aplus-sort--active .aplus-sort__icon svg,
+.aplus-sort:hover .aplus-sort__icon svg {
+  opacity: 1;
 }
 
-
-/* ============================================ */
-/* Modalities Column */
-/* ============================================ */
-
-.lmarena-mod-cell {
-  text-align: left;
-  padding: 14px 16px;
-}
-
-.lmarena-mod-container {
+/* Modalities: inputs on top, outputs below */
+.aplus-mods {
   display: flex;
   flex-direction: column;
   gap: 2px;
   pointer-events: none;
 }
 
-.lmarena-mod-row {
+.aplus-mods__row {
   display: flex;
-  gap: 6px;
-  align-items: center;
+  gap: 4px;
 }
 
-.lmarena-mod-icon {
-  width: 14px;
-  height: 14px;
+.aplus-mod {
+  width: 12px;
+  height: 12px;
 }
 
-html.dark .lmarena-mod-icon {
+html.dark .aplus-mod {
   filter: invert(1);
 }
 
-html.light .lmarena-mod-icon {
-  filter: none;
+.aplus-mod--off {
+  opacity: 0.22;
 }
-
-.lmarena-mod-icon.lmarena-mod-enabled {
-  opacity: 1;
-}
-
-.lmarena-mod-icon.lmarena-mod-disabled {
-  opacity: 0.3;
-}
-
 
 /* ============================================ */
-/* Tooltip Styles */
+/* "Columns" toolbar button + menu              */
+/* ============================================ */
+
+.aplus-columns-button__icon {
+  width: 16px;
+  height: 16px;
+  opacity: 0.85;
+}
+
+.aplus-menu {
+  position: fixed;
+  z-index: 10001;
+  width: 260px;
+  max-height: calc(100vh - 80px);
+  overflow-y: auto;
+  padding: 6px;
+  background: var(--aplus-surface);
+  border: 1px solid var(--aplus-border);
+  border-radius: 8px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  color: var(--aplus-text);
+  font-size: 14px;
+}
+
+.aplus-menu__section + .aplus-menu__section {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--aplus-border);
+}
+
+.aplus-menu__title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 8px 4px;
+  font-family: var(--lmp-mono);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--aplus-text-muted);
+}
+
+.aplus-menu__title img {
+  width: 12px;
+  height: 12px;
+}
+
+.aplus-menu__title em {
+  font-style: italic;
+}
+
+.aplus-menu__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.aplus-menu__row:hover {
+  background: var(--aplus-surface-hover);
+}
+
+.aplus-menu__label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Switch built on a native checkbox (keyboard + screen reader friendly) */
+.aplus-switch {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  flex: none;
+  width: 32px;
+  height: 18px;
+  margin: 0;
+  border-radius: 999px;
+  background: var(--aplus-border);
+  cursor: pointer;
+  transition: background 0.15s;
+}
+
+.aplus-switch::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--aplus-text-muted);
+  transition: transform 0.15s, background 0.15s;
+}
+
+.aplus-switch:checked {
+  background: var(--aplus-text);
+}
+
+.aplus-switch:checked::after {
+  transform: translateX(14px);
+  background: var(--aplus-surface);
+}
+
+.aplus-switch:focus-visible {
+  outline: 2px solid var(--aplus-text);
+  outline-offset: 2px;
+}
+
+.aplus-menu__footer {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 4px;
+  padding: 6px 8px 2px;
+  border-top: 1px solid var(--aplus-border);
+}
+
+.aplus-menu__link {
+  background: none;
+  border: 0;
+  padding: 2px 0;
+  color: var(--aplus-text-muted);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.aplus-menu__link:hover {
+  color: var(--aplus-text);
+  text-decoration: underline;
+}
+
+/* ============================================ */
+/* Tooltip                                      */
 /* ============================================ */
 
 .lmarena-price-tooltip {
   position: fixed;
-  z-index: 10000;
+  z-index: 10002;
   background: var(--lmp-bg-dark-alt);
   border: 1px solid var(--lmp-border);
   border-radius: 4px;
@@ -294,7 +337,11 @@ html.light .lmarena-mod-icon {
   transform: translateY(4px);
   transition: opacity 0.15s ease, transform 0.15s ease;
   min-width: 200px;
-  max-width: 280px;
+  max-width: 300px;
+  text-transform: none;
+  letter-spacing: normal;
+  white-space: normal;
+  text-align: left;
 }
 
 .lmarena-price-tooltip--visible {
@@ -356,7 +403,6 @@ html.light .lmarena-mod-icon {
 
 .lmarena-price-tooltip__row {
   display: flex;
-  justify-content: flex-start;
   gap: 8px;
   align-items: center;
 }
@@ -373,7 +419,6 @@ html.light .lmarena-mod-icon {
 .lmarena-price-tooltip__source {
   font-size: 11px;
   color: var(--lmp-text-dim);
-  text-align: left;
   margin-top: 6px;
   padding-top: 8px;
   border-top: 1px solid var(--lmp-border-dim);

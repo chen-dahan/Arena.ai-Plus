@@ -1,11 +1,10 @@
 {
   "manifest_version": 3,
   "name": "Arena.ai Plus",
-  "version": "3.1.0",
-  "description": "Adds Bang for Buck, Model Age & Modalities columns to the Arena.ai leaderboard, integrated into the native column picker.",
+  "version": "4.0.0",
+  "description": "Real API prices, context length, Bang for Buck, model age and generation alerts for Arena.ai leaderboards. Show or hide any column.",
   "permissions": [
-    "storage",
-    "tabs"
+    "storage"
   ],
   "host_permissions": [
     "https://openrouter.ai/*"

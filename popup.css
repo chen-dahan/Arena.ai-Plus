@@ -8,21 +8,6 @@
  * (at your option) any later version.
  */
 
-/* ---- Font faces ---- */
-@font-face {
-  font-family: 'Martina Plantijn';
-  src: url('https://db.onlinewebfonts.com/t/7947a483b0fb19b69955fcad3dc58848.woff2') format('woff2'),
-    url('https://db.onlinewebfonts.com/t/7947a483b0fb19b69955fcad3dc58848.woff') format('woff');
-  font-weight: 300;
-}
-
-@font-face {
-  font-family: 'Martina Plantijn';
-  src: url('https://db.onlinewebfonts.com/t/0bb7d8838e26b1174a331afdbe0022e3.woff2') format('woff2'),
-    url('https://db.onlinewebfonts.com/t/0bb7d8838e26b1174a331afdbe0022e3.woff') format('woff');
-  font-weight: 400;
-}
-
 /* ---- Design tokens ---- */
 :root {
   --bg-base: #18160F;
@@ -200,6 +185,37 @@ select option {
   pointer-events: none;
   color: var(--text-dim);
   font-size: 9px;
+}
+
+/* ---- Column toggles ---- */
+.column-list {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.column-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.column-label {
+  flex: 1;
+  font-size: 14px;
+  color: var(--text-secondary);
+}
+
+.section-hint {
+  margin-top: 10px;
+  font-size: 11px;
+  color: var(--text-dim);
+  line-height: 1.4;
+}
+
+.section-hint strong {
+  font-weight: 500;
+  color: var(--text-secondary);
 }
 
 /* ---- Alert / notification row ---- */

@@ -1,0 +1,159 @@
+/* Shared styles for the Chrome Web Store images (rendered with headless Chrome, see ../render.ps1) */
+@import url('https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=DM+Sans:opsz,wght@9..40,400;9..40,500;9..40,600&family=DM+Mono:wght@400;500&display=block');
+
+:root {
+  --bg: #12100b;
+  --bg-2: #1a1711;
+  --card: #262119;
+  --line: #3b3528;
+  --cream: #eee5d7;
+  --text: #ede6d6;
+  --muted: #a39a89;
+  --dim: #7a7268;
+  --accent: #c8bfb0;
+  --gold: #f2c46b;
+  --serif: 'Instrument Serif', 'Times New Roman', serif;
+  --sans: 'DM Sans', system-ui, sans-serif;
+  --mono: 'DM Mono', ui-monospace, monospace;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+html, body {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+body {
+  background:
+    radial-gradient(900px 520px at 12% -10%, rgba(242, 196, 107, 0.10), transparent 60%),
+    radial-gradient(700px 500px at 105% 110%, rgba(200, 191, 176, 0.08), transparent 60%),
+    var(--bg);
+  color: var(--text);
+  font-family: var(--sans);
+  -webkit-font-smoothing: antialiased;
+  position: relative;
+}
+
+/* Faint column grid, like Arena's leaderboard rules */
+body::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background-image: linear-gradient(to bottom, rgba(238, 229, 215, 0.035) 1px, transparent 1px);
+  background-size: 100% 44px;
+  mask-image: linear-gradient(to bottom, black, transparent 70%);
+  pointer-events: none;
+}
+
+.wordmark {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-family: var(--serif);
+  font-size: 26px;
+  color: var(--text);
+  letter-spacing: 0.005em;
+  white-space: nowrap;
+}
+
+.wordmark img { width: 30px; height: 30px; }
+.wordmark em { color: var(--accent); }
+
+.eyebrow {
+  font-family: var(--mono);
+  font-size: 13px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--gold);
+}
+
+h1 {
+  font-family: var(--serif);
+  font-weight: 400;
+  line-height: 1.02;
+  letter-spacing: -0.01em;
+  color: var(--text);
+}
+
+h1 em { color: var(--gold); }
+
+.lede {
+  font-size: 20px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.lede strong { color: var(--text); font-weight: 500; }
+
+.card {
+  position: absolute;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  overflow: hidden;
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.04) inset,
+    0 30px 80px rgba(0, 0, 0, 0.55),
+    0 8px 24px rgba(0, 0, 0, 0.35);
+}
+
+.card img { display: block; }
+
+.highlight {
+  position: absolute;
+  border: 2px solid var(--gold);
+  border-radius: 12px;
+  box-shadow: 0 0 0 6px rgba(242, 196, 107, 0.12), 0 0 40px rgba(242, 196, 107, 0.18);
+  pointer-events: none;
+}
+
+.tag {
+  position: absolute;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px 7px 9px;
+  border-radius: 999px;
+  background: var(--gold);
+  color: #1b1609;
+  font-family: var(--mono);
+  font-size: 13px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.4);
+}
+
+.tag img { width: 16px; height: 16px; }
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-size: 14px;
+  color: var(--muted);
+  background: rgba(38, 33, 25, 0.6);
+  white-space: nowrap;
+}
+
+.footer {
+  position: absolute;
+  left: 64px;
+  right: 64px;
+  bottom: 28px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-family: var(--mono);
+  font-size: 12px;
+  letter-spacing: 0.08em;
+  color: var(--dim);
+  text-transform: uppercase;
+}
+
+.footer .wordmark { text-transform: none; letter-spacing: 0.005em; font-size: 18px; }
+.footer .wordmark img { width: 20px; height: 20px; }

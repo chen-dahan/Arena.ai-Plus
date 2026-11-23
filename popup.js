@@ -11,36 +11,71 @@
 (function () {
     'use strict';
 
-    // DOM refs
+    // Content scripts listen to chrome.storage.onChanged, so saving here
+    // updates any open arena.ai tab without messaging (no "tabs" permission needed).
+
     const battleNotificationInput = document.getElementById('battle-notification');
     const notificationToggle = document.getElementById('notification-toggle');
     const notificationHint = document.getElementById('notification-hint');
+
+    let columnVisibility = { ...DEFAULT_COLUMN_VISIBILITY };
+    const columnToggles = new Map();
+
+    // ---- Column toggles ----
+    function buildColumnList(containerId, columns) {
+        const container = document.getElementById(containerId);
+        for (const column of columns) {
+            const row = document.createElement('div');
+            row.className = 'column-row';
+
+            const label = document.createElement('span');
+            label.className = 'column-label';
+            label.textContent = column.label;
+
+            const toggle = document.createElement('div');
+            toggle.className = 'toggle';
+            toggle.setAttribute('role', 'switch');
+            toggle.setAttribute('tabindex', '0');
+            toggle.setAttribute('aria-label', column.label);
+            toggle.innerHTML = '<div class="toggle-track"></div><div class="toggle-thumb"></div>';
+
+            const flip = () => {
+                columnVisibility[column.key] = !(columnVisibility[column.key] !== false);
+                renderColumnToggles();
+                chrome.storage.sync.set({ [COLUMN_VISIBILITY_KEY]: columnVisibility });
+            };
+            toggle.addEventListener('click', flip);
+            toggle.addEventListener('keydown', (e) => {
+                if (e.key === ' ' || e.key === 'Enter') {
+                    e.preventDefault();
+                    flip();
+                }
+            });
+
+            row.appendChild(label);
+            row.appendChild(toggle);
+            container.appendChild(row);
+            columnToggles.set(column.key, toggle);
+        }
+    }
+
+    function renderColumnToggles() {
+        for (const [key, toggle] of columnToggles) {
+            const on = columnVisibility[key] !== false;
+            toggle.classList.toggle('on', on);
+            toggle.setAttribute('aria-checked', String(on));
+        }
+    }
 
     // ---- Notification toggle ----
     notificationToggle.addEventListener('click', () => {
         const newState = !battleNotificationInput.checked;
         battleNotificationInput.checked = newState;
         notificationToggle.classList.toggle('on', newState);
-        savePreference(BATTLE_NOTIFICATION_KEY, newState, 'BATTLE_NOTIFICATION_CHANGED');
+        chrome.storage.sync.set({ [BATTLE_NOTIFICATION_KEY]: newState });
         updateNotificationHint();
     });
 
-    // ---- Load saved preferences ----
-    async function loadPreferences() {
-        try {
-            const result = await chrome.storage.sync.get([BATTLE_NOTIFICATION_KEY]);
-
-            // Notification
-            const notificationEnabled = result[BATTLE_NOTIFICATION_KEY] ?? true;
-            battleNotificationInput.checked = notificationEnabled;
-            notificationToggle.classList.toggle('on', notificationEnabled);
-            updateNotificationHint();
-        } catch (error) {
-            console.warn('Failed to load preferences:', error);
-        }
-    }
-
-    // ---- Notification hint ----
     function updateNotificationHint() {
         if (!('Notification' in window)) {
             notificationHint.textContent = 'Notifications not supported in this browser';
@@ -56,18 +91,31 @@
         }
     }
 
-    // ---- Save & notify content scripts ----
-    async function savePreference(key, value, messageType) {
+    // ---- Load saved preferences ----
+    async function loadPreferences() {
         try {
-            await chrome.storage.sync.set({ [key]: value });
-            const tabs = await chrome.tabs.query({ url: 'https://arena.ai/*' });
-            for (const tab of tabs) {
-                chrome.tabs.sendMessage(tab.id, { type: messageType, value }).catch(() => { });
-            }
+            const result = await chrome.storage.sync.get([
+                COLUMN_VISIBILITY_KEY, LEGACY_COLUMN_VISIBILITY_KEY, BATTLE_NOTIFICATION_KEY
+            ]);
+            columnVisibility = resolveColumnVisibility(result[COLUMN_VISIBILITY_KEY], result[LEGACY_COLUMN_VISIBILITY_KEY]);
+            renderColumnToggles();
+
+            const notificationEnabled = result[BATTLE_NOTIFICATION_KEY] ?? true;
+            battleNotificationInput.checked = notificationEnabled;
+            notificationToggle.classList.toggle('on', notificationEnabled);
+            updateNotificationHint();
         } catch (error) {
-            console.warn('Failed to save preference:', error);
+            console.warn('Failed to load preferences:', error);
         }
     }
+
+    // Keep in sync if the Columns menu on the page changes things while the popup is open
+    chrome.storage.onChanged.addListener((changes, area) => {
+        if (area === 'sync' && changes[COLUMN_VISIBILITY_KEY]) {
+            columnVisibility = resolveColumnVisibility(changes[COLUMN_VISIBILITY_KEY].newValue);
+            renderColumnToggles();
+        }
+    });
 
     // ---- Version display ----
     function displayVersion() {
@@ -103,7 +151,7 @@
             tooltip.style.left = `${rect.left}px`;
             tooltip.style.top = '0px';
             const tooltipHeight = tooltip.offsetHeight;
-            tooltip.style.top = `${rect.top - tooltipHeight - 6}px`;
+            tooltip.style.top = `${Math.max(4, rect.top - tooltipHeight - 6)}px`;
         });
 
         el.addEventListener('mouseleave', () => {
@@ -114,6 +162,9 @@
     });
 
     // ---- Initialize ----
+    buildColumnList('arena-columns', ARENA_COLUMNS);
+    buildColumnList('plus-columns', PLUS_COLUMNS);
+    renderColumnToggles();
     loadPreferences();
     displayVersion();
 })();

@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>02 Bang for Buck</title>
+<link rel="stylesheet" href="common.css">
+<style>
+  .copy { position: absolute; left: 64px; top: 92px; width: 500px; }
+  h1 { font-size: 62px; margin-top: 16px; }
+  .lede { margin-top: 18px; font-size: 19px; }
+  .points { margin-top: 34px; display: flex; flex-direction: column; gap: 22px; }
+  .point { display: grid; grid-template-columns: 40px 1fr; gap: 14px; align-items: start; }
+  .point .icon {
+    width: 40px; height: 40px; border-radius: 10px;
+    display: grid; place-items: center;
+    background: rgba(242, 196, 107, 0.12); border: 1px solid rgba(242, 196, 107, 0.35);
+    color: var(--gold); font-size: 19px;
+  }
+  .point b { display: block; font-size: 17px; font-weight: 600; color: var(--text); margin-bottom: 3px; }
+  .point span { font-size: 15.5px; line-height: 1.45; color: var(--muted); }
+
+  .shot { left: 616px; top: 96px; width: 620px; height: 557px; }
+  .shot img { position: absolute; left: -360px; top: 0; }
+  /* cover Arena's chart labels above the column headers (left and right of the tooltip) */
+  .cover { position: absolute; top: 0; height: 68px; background: var(--card); }
+  .cover.l { left: 0; width: 138px; }
+  .cover.r { left: 502px; right: 0; }
+  .cover.m { left: 138px; width: 364px; height: 9px; }
+  .hl { left: 296px; top: 290px; width: 120px; height: 40px; border-radius: 10px; }
+  .hl2 { left: 296px; top: 503px; width: 120px; height: 40px; border-radius: 10px; }
+  .t1 { left: 940px; top: 676px; }
+  .footer { bottom: 26px; }
+</style>
+</head>
+<body>
+  <div class="copy">
+    <div class="eyebrow">Bang for Buck</div>
+    <h1>The smartest model <em>for your money.</em></h1>
+    <p class="lede">One score that weighs each model's quality against what it actually costs to run.</p>
+    <div class="points">
+      <div class="point"><div class="icon">$</div><div><b>Real cost, not list price</b><span>Arena's measured median cost per task, including the tokens a model really burns.</span></div></div>
+      <div class="point"><div class="icon">★</div><div><b>Quality first</b><span>Near-top models that cost less win. Not cheap filler.</span></div></div>
+      <div class="point"><div class="icon">🥇</div><div><b>Medals on every leaderboard</b><span>The three best-value picks, from WebDev and agents to image and video.</span></div></div>
+    </div>
+  </div>
+
+  <div class="card shot">
+    <img src="../captures/bfb-tooltip.png" alt="">
+    <div class="cover l"></div><div class="cover r"></div><div class="cover m"></div>
+    <div class="highlight hl"></div>
+    <div class="highlight hl2"></div>
+  </div>
+
+  <div class="footer"><span class="wordmark" style="font-size:18px"><img src="../../icons/arenaaiplus-icon.svg" alt="" style="width:20px;height:20px"><span><em>Arena</em>.ai Plus</span></span><span>100 = best value on the leaderboard</span></div>
+</body>
+</html>

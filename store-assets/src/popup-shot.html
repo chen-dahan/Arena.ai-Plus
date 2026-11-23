@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Popup shot</title>
+  <!-- Renders the real popup markup, styles and scripts outside the extension (for store images) -->
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,wght@0,300;0,400;0,500;1,300&family=DM+Mono:wght@300;400&display=block">
+  <link rel="stylesheet" href="../../popup.css">
+  <script>
+    // Stand-in for the extension APIs; one Arena column switched off to show the toggles in both states
+    window.__store = { 'aplus-column-visibility': { 'arena-blended': false }, 'lmarena-battle-notification': true };
+    window.chrome = {
+      runtime: { getManifest: () => ({ version: '4.0.0' }) },
+      storage: {
+        sync: {
+          async get(keys) { const o = {}; keys.forEach(k => { if (k in __store) o[k] = __store[k]; }); return o; },
+          async set() {}
+        },
+        onChanged: { addListener() {} }
+      }
+    };
+  </script>
+  <style>body { background: transparent; } .panel { margin: 0; }</style>
+</head>
+<body>
+  <div class="panel">
+    <div class="header">
+      <div class="header-left">
+        <div class="pillar-mark"></div>
+        <div class="title"><em>Arena</em>.ai Plus</div>
+        <img src="../../icons/arenaaiplus-icon.svg" class="header-icon" alt="">
+      </div>
+      <span class="version" id="popup-version"></span>
+    </div>
+    <div class="section">
+      <div class="section-label">Arena columns</div>
+      <div class="column-list" id="arena-columns"></div>
+    </div>
+    <div class="section">
+      <div class="section-label">Plus columns</div>
+      <div class="column-list" id="plus-columns"></div>
+      <p class="section-hint">Also available from the <strong>Columns</strong> button next to Filters on any leaderboard.</p>
+    </div>
+    <div class="section" data-tooltip="notification">
+      <div class="alert-row">
+        <span class="bell-icon">🔔</span>
+        <span class="alert-label">Generation Complete Alerts</span>
+        <input type="checkbox" id="battle-notification" hidden>
+        <div class="toggle" id="notification-toggle"><div class="toggle-track"></div><div class="toggle-thumb"></div></div>
+      </div>
+      <p class="notification-hint" id="notification-hint"></p>
+    </div>
+    <div class="footer">
+      <a class="footer-btn footer-btn-donate"><img src="../../icons/kofi_symbol.svg" class="footer-icon" alt=""> Donate</a>
+      <a class="footer-btn footer-btn-github"><img src="../../icons/github-mark.svg" class="footer-icon github-icon" alt=""> GitHub</a>
+    </div>
+    <div class="attribution">Prices from <a>Arena.ai</a> · age &amp; modalities from <a>OpenRouter</a></div>
+  </div>
+  <div class="lmarena-price-tooltip" id="popup-tooltip"></div>
+  <script src="../../shared.js"></script>
+  <script src="../../popup.js"></script>
+</body>
+</html>

@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>04 Notifications</title>
+<link rel="stylesheet" href="common.css">
+<style>
+  .copy { position: absolute; left: 64px; top: 96px; width: 520px; }
+  h1 { font-size: 62px; margin-top: 16px; }
+  .lede { margin-top: 18px; font-size: 18.5px; }
+
+  .compare { margin-top: 34px; display: flex; flex-direction: column; gap: 12px; }
+  .row { display: grid; grid-template-columns: 30px 1fr; gap: 14px; align-items: center; padding: 14px 16px; border-radius: 12px; border: 1px solid var(--line); background: rgba(38, 33, 25, 0.55); }
+  .row .mark { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; font-size: 15px; font-weight: 600; }
+  .row b { display: block; font-size: 15px; font-weight: 600; }
+  .row span { font-size: 14px; color: var(--muted); }
+  .row.off .mark { background: rgba(122, 114, 104, 0.2); color: var(--dim); }
+  .row.off b { color: var(--muted); }
+  .row.on { border-color: rgba(242, 196, 107, 0.5); background: rgba(242, 196, 107, 0.08); }
+  .row.on .mark { background: var(--gold); color: #1b1609; }
+  .row.on b { color: var(--text); }
+
+  /* Generic browser window */
+  .window { left: 640px; top: 120px; width: 580px; height: 470px; background: #1d1a14; }
+  .tabs { display: flex; align-items: flex-end; gap: 4px; padding: 12px 12px 0; background: #14120d; height: 50px; }
+  .dots { display: flex; gap: 7px; padding: 0 10px 14px 4px; }
+  .dots i { width: 11px; height: 11px; border-radius: 50%; background: #3b3528; display: block; }
+  .tab { height: 36px; padding: 0 14px; display: flex; align-items: center; gap: 8px; border-radius: 10px 10px 0 0; font-size: 13px; color: var(--muted); background: #1a1711; max-width: 170px; white-space: nowrap; overflow: hidden; }
+  .tab .fav { width: 14px; height: 14px; border-radius: 4px; background: #3b3528; flex: none; }
+  .tab.active { background: #1d1a14; color: var(--text); }
+  .tab.ready { background: rgba(242, 196, 107, 0.14); color: var(--gold); box-shadow: inset 0 0 0 1px rgba(242, 196, 107, 0.55); font-weight: 600; }
+  .tab.ready img { width: 14px; height: 14px; }
+  .page { padding: 34px 36px; }
+  .page .line { height: 12px; border-radius: 6px; background: #2b261d; margin-bottom: 14px; }
+  .page .line.h { height: 22px; width: 55%; margin-bottom: 26px; background: #332d22; }
+  .page .block { margin-top: 28px; height: 170px; border-radius: 12px; background: #221e17; border: 1px solid #2e2920; }
+
+  .pulse { position: absolute; left: 912px; top: 94px; font-family: var(--mono); font-size: 12px; letter-spacing: 0.1em; color: var(--gold); text-transform: uppercase; }
+
+  /* Desktop notification */
+  .toast {
+    position: absolute; left: 760px; top: 520px; width: 460px;
+    display: grid; grid-template-columns: 56px 1fr; gap: 16px; align-items: center;
+    padding: 18px 20px; border-radius: 14px;
+    background: #2a251c; border: 1px solid #4a4430;
+    box-shadow: 0 30px 70px rgba(0, 0, 0, 0.6), 0 0 0 6px rgba(242, 196, 107, 0.08);
+  }
+  .toast img { width: 56px; height: 56px; }
+  .toast .app { font-size: 12.5px; color: var(--dim); margin-bottom: 4px; }
+  .toast .title { font-size: 18px; font-weight: 600; color: var(--text); }
+  .toast .body { font-size: 15px; color: var(--muted); margin-top: 3px; }
+  .toast-label { position: absolute; left: 760px; top: 684px; font-family: var(--mono); font-size: 12px; letter-spacing: 0.12em; text-transform: uppercase; color: var(--dim); }
+</style>
+</head>
+<body>
+  <div class="copy">
+    <div class="eyebrow">Generation alerts</div>
+    <h1>Go do something else. <em>We'll ping you.</em></h1>
+    <p class="lede">Waiting on a long code generation? Switch tabs. The moment a battle, side-by-side or chat finishes, you get a desktop notification and the tab title flashes.</p>
+    <div class="compare">
+      <div class="row off"><div class="mark">✕</div><div><b>Arena.ai on its own</b><span>An in-page toast, seen only once you're back on the tab</span></div></div>
+      <div class="row on"><div class="mark">✓</div><div><b>With Arena.ai Plus</b><span>Desktop notification + flashing tab, right when it's ready</span></div></div>
+    </div>
+  </div>
+
+  <div class="card window">
+    <div class="tabs">
+      <div class="dots"><i></i><i></i><i></i></div>
+      <div class="tab"><span class="fav"></span>Inbox</div>
+      <div class="tab active"><span class="fav"></span>Q3 planning doc</div>
+      <div class="tab ready"><img src="../../icons/icon32.png" alt="">🏆 Ready to Vote!</div>
+    </div>
+    <div class="page">
+      <div class="line h"></div>
+      <div class="line" style="width:92%"></div>
+      <div class="line" style="width:86%"></div>
+      <div class="line" style="width:70%"></div>
+      <div class="block"></div>
+    </div>
+  </div>
+  <div class="pulse">arena.ai, in the background ↓</div>
+
+  <div class="toast">
+    <img src="../../icons/icon128.png" alt="">
+    <div>
+      <div class="app">arena.ai</div>
+      <div class="title">Arena.ai Ready! 🏆</div>
+      <div class="body">Generation complete - ready to vote!</div>
+    </div>
+  </div>
+  <div class="toast-label">Desktop notification</div>
+
+  <div class="footer"><span class="wordmark"><img src="../../icons/arenaaiplus-icon.svg" alt=""><span><em>Arena</em>.ai Plus</span></span><span>Battle · Side-by-side · Direct chat</span></div>
+</body>
+</html>
