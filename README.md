@@ -12,6 +12,17 @@
 
 > **Note:** Arena.ai's leaderboards only show a blended price (3:1) and an estimated cost per task. Arena.ai Plus adds the separate input / output prices and context lengths that Arena already knows about but doesn't show in the list, alongside the Plus-exclusive columns.
 
+## What's new in 4.0
+
+Arena.ai redesigned its leaderboards, so 4.0 is a full rebuild:
+- Works on **all 20 leaderboards** again, including the new Agent indexes.
+- A smarter **Bang for Buck**, built on Arena's measured cost per task - quality first.
+- Real **input / output prices** and a new **Context Length** column.
+- A **Columns** button next to Filters: show or hide any column, Arena's own included.
+- Better **model ages** for image and video models, from Arena's leaderboard changelog.
+- **Fewer permissions** - no more "Read your browsing history" install warning.
+- **Generation alerts** are still here: Arena.ai still doesn't send browser notifications.
+
 ---
 
 ## Key Features
@@ -29,12 +40,16 @@ The core value metric - designed to surface the **smartest models for the lowest
 - Works on every leaderboard, including the Agent indexes, image and video. Hover a score for the breakdown.
 - 🥇🥈🥉 medals mark the top 3 value picks on each leaderboard. See [the logic](#the-bang-for-buck-logic) below.
 
+![Bang for Buck](store-assets/output/02-bang-for-buck.png)
+
 ### <img src="icons/arenaaiplus-icon.svg" width="16" align="center"> Deep Model Insights
 - **Model Age** - See how many days since each model first appeared (released on OpenRouter or added to Arena's leaderboards, whichever came first), so you can spot the newest contenders at a glance.
 - **Modalities** - Visual icons indicating support for Text, Image, Audio, or Video (both Input and Output). (Hidden on image and video leaderboards.)
 
 ### <img src="icons/arenaaiplus-icon.svg" width="16" align="center"> Columns Menu
 A **Columns** button next to Arena's Filters lets you show or hide every column - Arena's Score, Cost per task and Blended price, and all Plus columns. Your choice is remembered and also available from the extension popup.
+
+![Columns menu and popup](store-assets/output/03-columns.png)
 
 ### <img src="icons/arenaaiplus-icon.svg" width="16" align="center"> Sorting
 Click the Price, Context, Bang for Buck or Model Age header to sort the full leaderboard.
@@ -79,6 +94,14 @@ It works on every leaderboard with an Elo-style score (text, code, vision, searc
 
 ---
 
+## Privacy
+
+No accounts, no tracking, no data collection. The extension only reads the public Arena.ai leaderboard page you're viewing and public model data from OpenRouter; your settings stay in your browser. See [PRIVACY.md](PRIVACY.md).
+
+## Support
+
+Arena.ai Plus is a free, one-person side project. If it saves you money on API bills, [a coffee on Ko-fi](https://ko-fi.com/arenaaiplus) keeps it working every time Arena changes its site. ☕
+
 ## Store assets
 
 Chrome Web Store screenshots, promo tiles and listing copy live in [`store-assets/`](store-assets/LISTING.md). The images are HTML compositions of real captures, rendered at the exact store sizes with headless Chrome (`store-assets/render.ps1`). The folder is not part of the extension - leave it out of the upload zip.
@@ -93,4 +116,4 @@ Distributed under the GPLv3 License. See `LICENSE` for more information.
 
 ---
 
-*Note: This extension is not affiliated with Arena.ai. Prices, scores and ranks come from Arena.ai's public leaderboards; model age and modalities come from the [OpenRouter](https://openrouter.ai) public API.*
+*Note: This extension is not affiliated with Arena.ai. Prices, costs, context lengths, scores and ranks come from Arena.ai's public leaderboards; model age comes from the [OpenRouter](https://openrouter.ai) public API and Arena's leaderboard changelog; modalities (and missing context lengths) come from OpenRouter.*
